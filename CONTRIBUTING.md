@@ -81,7 +81,9 @@ the reason for it is still at hand.
 
 ## Release Checklist
 
-When bumping a version, open a PR from `develop` → `main` with:
+For a regular release, go through the items below in a preparation PR
+(`chore/release-X.Y.Z` → `develop`, titled `chore: release vX.Y.Z`), then open
+the release PR from `develop` → `main`, which carries the changes to `main`:
 
 1. Update `version` in `package.json` and `.claude-plugin/plugin.json` — the `versions` job in CI fails when the two disagree, or when either declares no version
    - Correcting a mismatch is the one version edit that does not need a release PR: the two files disagreeing is a bug, and CI is red until it is fixed

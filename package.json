@@ -1,6 +1,6 @@
 {
   "name": "@coo-quack/sensitive-canary",
-  "version": "0.17.0",
+  "version": "0.17.1",
   "description": "Claude Code hooks that block secrets and PII before they reach the Anthropic API",
   "license": "MIT",
   "author": "coo-quack",
@@ -49,11 +49,11 @@
     "prepare": "pnpm run build"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.7",
-    "@types/node": "26.6.6",
-    "typescript": "7.0.2",
+    "@biomejs/biome": "2.6.12",
+    "@types/node": "26.6.12",
+    "typescript": "7.1.2",
     "vitepress": "2.0.0-alpha.19",
-    "vitest": "5.1.0"
+    "vitest": "5.1.2"
   },
-  "packageManager": "pnpm@12.18.0"
+  "packageManager": "pnpm@12.31.0"
 }
