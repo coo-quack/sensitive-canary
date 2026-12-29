@@ -123,6 +123,11 @@ describe("rtk", () => {
     "rtk sudo cat secrets.txt",
     "rtk run -c 'cat secrets.txt'",
     "rtk run --shell bash -c 'cat secrets.txt'",
+    "rtk run -c 'cat secrets.txt' --shell bash",
+    "rtk run --command 'cat secrets.txt'",
+    "rtk run --command='cat secrets.txt'",
+    "rtk run -c 'cat<secrets.txt'",
+    "rtk run 'cat<secrets.txt'",
     "rtk proxy rtk read secrets.txt",
     "cd . && rtk read secrets.txt",
   ])("%j reads the file", (command) => {
@@ -133,6 +138,9 @@ describe("rtk", () => {
     "rtk",
     "rtk ls secrets.txt",
     "rtk wc secrets.txt",
+    "rtk run wc < secrets.txt",
+    "rtk run -c 'ls secrets.txt'",
+    "rtk smart secrets.txt",
     "rtk find . -name secrets.txt",
     "rtk gh pr comment 1 --body 'cat secrets.txt'",
     "echo rtk read secrets.txt",
@@ -141,12 +149,16 @@ describe("rtk", () => {
     expect(paths(command)).not.toContain("secrets.txt");
   });
 
-  it.each(["rtk env", "rtk env -f AWS", "rtk run env", "rtk run -c env"])(
-    "%j prints the environment",
-    (command) => {
-      expect(extractCommandRefs(command).dumpsEnvironment).toBe(true);
-    },
-  );
+  it.each([
+    "rtk env",
+    "rtk env -f AWS",
+    "rtk env FOO=1 cat f",
+    "rtk run env",
+    "rtk run -c env",
+    "rtk run -c env --shell sh",
+  ])("%j prints the environment", (command) => {
+    expect(extractCommandRefs(command).dumpsEnvironment).toBe(true);
+  });
 
   it("rtk rg with no path searches the working directory", () => {
     expect(extractCommandRefs("rtk rg pattern").searchesWorkingDirectory).toBe(

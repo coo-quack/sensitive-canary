@@ -45,6 +45,11 @@ import {
   tokenizeSegments,
 } from "./shell.ts";
 
+interface FoundCommand {
+  start: number;
+  name: string;
+}
+
 // The command whose operands matter: the index of the token naming it, and the
 // name it is looked up by.
 //
@@ -87,18 +92,14 @@ function findCommand(tokens: ShellToken[], from = 0): FoundCommand {
   return { start: lead, name: leadName };
 }
 
-interface FoundCommand {
-  start: number;
-  name: string;
-}
-
-// The command an `rtk` at `rtk` stands for. A reading subcommand is looked up as
-// `cat`. `rtk env` prints the environment whatever follows it, unlike `env`, so
-// it keeps a name of its own. A command line in a single word (`rtk run -c "cat
-// f"`, `rtk summary "cat f"`, or any after `--shell`) is read as `eval` reads it.
-function findRtkCommand(tokens: ShellToken[], rtk: number): FoundCommand {
-  const start = leadCommandIndex(tokens, rtk + 1);
-  if (start === -1) return { start: rtk, name: "rtk" };
+// The command that the `rtk` at `index` stands for. A reading subcommand is
+// looked up as `cat`. `rtk env` prints the environment whatever follows it,
+// unlike `env`, so it keeps a name of its own. A command line in a single word,
+// which rtk hands to a shell (`rtk run -c "cat f"`, `rtk summary "cat f"`), is
+// read as `eval` reads it.
+function findRtkCommand(tokens: ShellToken[], index: number): FoundCommand {
+  const start = leadCommandIndex(tokens, index + 1);
+  if (start === -1) return { start: index, name: "rtk" };
 
   const subcommand = tokens[start]?.value ?? "";
   if (RTK_READ_SUBCOMMANDS.has(subcommand)) return { start, name: "cat" };
@@ -106,10 +107,11 @@ function findRtkCommand(tokens: ShellToken[], rtk: number): FoundCommand {
   if (!RTK_RUN_SUBCOMMANDS.has(subcommand)) return findCommand(tokens, start);
 
   const inner = leadCommandIndex(tokens, start + 1);
-  if (inner === -1) return { start, name: subcommand };
+  const flags = tokens.slice(start + 1, inner === -1 ? undefined : inner);
   const inOneWord =
-    /\s/.test(tokens[inner]?.value ?? "") ||
-    tokens.slice(start + 1, inner).some((t) => t.value === "--shell");
+    inner === -1 ||
+    /[\s;&|<>()]/.test(tokens[inner]?.value ?? "") ||
+    flags.some((t) => /^(?:-c|--command|--shell)(?:=|$)/.test(t.value));
   return inOneWord ? { start, name: "eval" } : findCommand(tokens, inner);
 }
 
@@ -625,8 +627,9 @@ function collectSegmentRefs(tokens: ShellToken[], depth: number): CommandRefs {
   if (cmd === "eval") {
     for (const operand of operands) {
       if (operand.redirect) continue;
-      mergeRefs(refs, extractCommandRefs(operand.value, depth + 1));
-      refs.paths.push(...extractQuotedLiterals(operand.value));
+      const script = operand.value.replace(/^--command=/, ""); // rtk run
+      mergeRefs(refs, extractCommandRefs(script, depth + 1));
+      refs.paths.push(...extractQuotedLiterals(script));
     }
   }
 

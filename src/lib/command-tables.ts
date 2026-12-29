@@ -221,8 +221,9 @@ export const WRAPPER_COMMANDS = new Set([
 ]);
 
 // rtk (https://github.com/rtk-ai/rtk) filters what other commands print, and
-// its first word is always a subcommand, so the command it stands for is known
-// rather than searched for. These print the file they are handed.
+// the first word after its flags is always a subcommand, so the command it stands
+// for is known rather than searched for. These print the file they are handed.
+// `smart` is absent: it prints a summary, not the lines.
 export const RTK_READ_SUBCOMMANDS = new Set(["read", "json", "log"]);
 
 // rtk subcommands that run the command line after them. `proxy` is the older
