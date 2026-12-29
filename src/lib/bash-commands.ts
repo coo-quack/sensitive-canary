@@ -25,6 +25,8 @@ import {
   POSIX_SHELLS,
   patternSupplyingFlag,
   RECURSIVE_BY_DEFAULT,
+  RTK_READ_SUBCOMMANDS,
+  RTK_RUN_SUBCOMMANDS,
   TAR_COMMANDS,
   TARGET_DIRECTORY_COMMANDS,
   WRAPPER_COMMANDS,
@@ -43,7 +45,8 @@ import {
   tokenizeSegments,
 } from "./shell.ts";
 
-// Index of the token naming the command whose operands matter.
+// The command whose operands matter: the index of the token naming it, and the
+// name it is looked up by.
 //
 // The lead command is the first token that is not a flag, redirection or
 // `VAR=value` assignment. Only a known wrapper (`sudo`, `env`, `timeout`, …)
@@ -62,20 +65,52 @@ import {
 // otherwise resolved to the `cat` sitting in echo's arguments. Past any other
 // unclassifiable name the search continues, since that name may be a wrapper
 // flag's value rather than the command.
-function findCommandIndex(tokens: ShellToken[]): number {
-  const lead = leadCommandIndex(tokens);
-  if (lead === -1) return 0;
+function findCommand(tokens: ShellToken[], from = 0): FoundCommand {
+  const lead = leadCommandIndex(tokens, from);
+  if (lead === -1) {
+    return { start: from, name: commandName(tokens[from]?.value ?? "") };
+  }
 
   const leadName = commandName(tokens[lead]?.value ?? "");
-  if (!WRAPPER_COMMANDS.has(leadName)) return lead;
+  if (leadName === "rtk") return findRtkCommand(tokens, lead);
+  if (!WRAPPER_COMMANDS.has(leadName)) return { start: lead, name: leadName };
 
   for (let i = lead + 1; i < tokens.length; i++) {
     const tok = tokens[i];
     if (tok === undefined || isNonCommandToken(tok)) continue;
     const name = commandName(tok.value);
-    if (isWrapperTarget(name) || ARGUMENT_ONLY_COMMANDS.has(name)) return i;
+    if (name === "rtk") return findRtkCommand(tokens, i);
+    if (isWrapperTarget(name) || ARGUMENT_ONLY_COMMANDS.has(name)) {
+      return { start: i, name };
+    }
   }
-  return lead;
+  return { start: lead, name: leadName };
+}
+
+interface FoundCommand {
+  start: number;
+  name: string;
+}
+
+// The command an `rtk` at `rtk` stands for. A reading subcommand is looked up as
+// `cat`. `rtk env` prints the environment whatever follows it, unlike `env`, so
+// it keeps a name of its own. A command line in a single word (`rtk run -c "cat
+// f"`, `rtk summary "cat f"`, or any after `--shell`) is read as `eval` reads it.
+function findRtkCommand(tokens: ShellToken[], rtk: number): FoundCommand {
+  const start = leadCommandIndex(tokens, rtk + 1);
+  if (start === -1) return { start: rtk, name: "rtk" };
+
+  const subcommand = tokens[start]?.value ?? "";
+  if (RTK_READ_SUBCOMMANDS.has(subcommand)) return { start, name: "cat" };
+  if (subcommand === "env") return { start, name: "rtk env" };
+  if (!RTK_RUN_SUBCOMMANDS.has(subcommand)) return findCommand(tokens, start);
+
+  const inner = leadCommandIndex(tokens, start + 1);
+  if (inner === -1) return { start, name: subcommand };
+  const inOneWord =
+    /\s/.test(tokens[inner]?.value ?? "") ||
+    tokens.slice(start + 1, inner).some((t) => t.value === "--shell");
+  return inOneWord ? { start, name: "eval" } : findCommand(tokens, inner);
 }
 
 // The words in a token list, with each redirection's target taken out along with
@@ -96,18 +131,18 @@ function wordsOf(tokens: readonly ShellToken[]): ShellToken[] {
   return words;
 }
 
-// Index of the first token that is not a flag, redirection, keyword or
-// `VAR=value` assignment, or -1 when there is none. `function NAME` is skipped
-// as a keyword with its name, so `function f { env; }` leads with `env`, as
-// `f() { env; }` does.
-function leadCommandIndex(tokens: ShellToken[]): number {
+// Index of the first token at or after `from` that is not a flag, redirection,
+// keyword or `VAR=value` assignment, or -1 when there is none. `function NAME`
+// is skipped as a keyword with its name, so `function f { env; }` leads with
+// `env`, as `f() { env; }` does.
+function leadCommandIndex(tokens: ShellToken[], from = 0): number {
   // A redirection may come before the command — `< secrets cat` is `cat` reading
   // `secrets`. The operator is skipped as a non-command token, but its target is
   // an ordinary word, so `secrets` was taken for the command name and the real
   // one went unclassified: nothing of its operands was collected, and a spelling
   // away from `cat < secrets`, which blocks.
   let skipRedirectTarget = false;
-  for (let i = 0; i < tokens.length; i++) {
+  for (let i = from; i < tokens.length; i++) {
     const token = tokens[i];
     if (token === undefined) continue;
     if (skipRedirectTarget) {
@@ -192,7 +227,7 @@ function inspectVariableBuiltin(
 
 // `env` and `printenv` print the environment unless they are being used to run
 // another command. `sudo printenv` counts; `env FOO=1 cat f` does not. The
-// command is located with findCommandIndex, so wrapper flags and operands
+// command is located with findCommand, so wrapper flags and operands
 // (`sudo -u root printenv`, `timeout 5 env`) cannot hide it. The shell builtins
 // that list variables are read first.
 function inspectEnvironmentCommand(tokens: ShellToken[]): {
@@ -204,11 +239,8 @@ function inspectEnvironmentCommand(tokens: ShellToken[]): {
   const builtin = inspectVariableBuiltin(tokens);
   if (builtin !== null) return builtin;
 
-  const start = findCommandIndex(tokens);
-  const cmdToken = tokens[start];
-  if (cmdToken === undefined) return nothing;
-
-  const name = commandName(cmdToken.value);
+  const { start, name } = findCommand(tokens);
+  if (name === "rtk env") return { dumps: true, named: [] };
   if (name !== "env" && name !== "printenv") return nothing;
 
   // `printenv` prints the whole environment unless it is given variables to
@@ -421,8 +453,7 @@ function stdinPrograms(
   const heredocReaders = new Set<string>();
 
   for (const { tokens, afterPipe } of segments) {
-    const start = findCommandIndex(tokens);
-    const cmd = commandName(tokens[start]?.value ?? "");
+    const { start, name: cmd } = findCommand(tokens);
     // `source /dev/stdin` and `. /dev/stdin` run what they are piped too.
     const interpreter =
       INLINE_CODE_COMMANDS.has(cmd) || cmd === "source" || cmd === ".";
@@ -538,11 +569,10 @@ function collectSegmentRefs(tokens: ShellToken[], depth: number): CommandRefs {
     lists: [],
   };
 
-  const start = findCommandIndex(tokens);
+  const { start, name: cmd } = findCommand(tokens);
   const cmdToken = tokens[start];
   if (cmdToken === undefined) return refs;
 
-  const cmd = commandName(cmdToken.value);
   const operands = tokens.slice(start + 1);
 
   // `< secrets cat` puts the redirection before the command, so its target is

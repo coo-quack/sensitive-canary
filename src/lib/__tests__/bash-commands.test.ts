@@ -27,6 +27,8 @@ import {
   INLINE_CODE_READS_OPERANDS,
   PATTERN_OR_SCRIPT_FIRST_COMMANDS,
   POSIX_SHELLS,
+  RTK_READ_SUBCOMMANDS,
+  RTK_RUN_SUBCOMMANDS,
   TAR_COMMANDS,
   TARGET_DIRECTORY_COMMANDS,
   WRAPPER_COMMANDS,
@@ -84,6 +86,72 @@ const FILE_READ_EXPECTED = [
 describe("commands that print the files they are given", () => {
   it.each([...FILE_READ_COMMANDS])("%s names its operand", (cmd) => {
     expect(paths(`${cmd} secrets.txt`)).toContain("secrets.txt");
+  });
+});
+
+// rtk stands in front of another command, or reads the file itself.
+describe("rtk", () => {
+  it.each([...RTK_READ_SUBCOMMANDS])("rtk %s names its operand", (sub) => {
+    expect(paths(`rtk ${sub} secrets.txt`)).toEqual(["secrets.txt"]);
+  });
+
+  it.each([...RTK_RUN_SUBCOMMANDS])(
+    "rtk %s is judged by the command it runs",
+    (sub) => {
+      expect(paths(`rtk ${sub} cat secrets.txt`)).toEqual(["secrets.txt"]);
+      expect(paths(`rtk ${sub} "cat secrets.txt"`)).toContain("secrets.txt");
+      expect(paths(`rtk ${sub} --shell sh "cat secrets.txt"`)).toContain(
+        "secrets.txt",
+      );
+      expect(paths(`rtk ${sub} ls secrets.txt`)).toEqual([]);
+      expect(paths(`rtk ${sub}`)).toEqual([]);
+    },
+  );
+
+  it.each([
+    "rtk cat secrets.txt",
+    "rtk diff secrets.txt",
+    "rtk grep pattern secrets.txt",
+    "rtk git diff secrets.txt",
+    "/opt/homebrew/bin/rtk read secrets.txt",
+    "rtk -v read secrets.txt",
+    "rtk --skip-env read -n secrets.txt",
+    "rtk read < secrets.txt",
+    "FOO=1 rtk read secrets.txt",
+    "sudo -u root rtk read secrets.txt",
+    "timeout 5 rtk read secrets.txt",
+    "rtk sudo cat secrets.txt",
+    "rtk run -c 'cat secrets.txt'",
+    "rtk run --shell bash -c 'cat secrets.txt'",
+    "rtk proxy rtk read secrets.txt",
+    "cd . && rtk read secrets.txt",
+  ])("%j reads the file", (command) => {
+    expect(paths(command)).toContain("secrets.txt");
+  });
+
+  it.each([
+    "rtk",
+    "rtk ls secrets.txt",
+    "rtk wc secrets.txt",
+    "rtk find . -name secrets.txt",
+    "rtk gh pr comment 1 --body 'cat secrets.txt'",
+    "echo rtk read secrets.txt",
+    "read secrets.txt",
+  ])("%j does not read the file", (command) => {
+    expect(paths(command)).not.toContain("secrets.txt");
+  });
+
+  it.each(["rtk env", "rtk env -f AWS", "rtk run env", "rtk run -c env"])(
+    "%j prints the environment",
+    (command) => {
+      expect(extractCommandRefs(command).dumpsEnvironment).toBe(true);
+    },
+  );
+
+  it("rtk rg with no path searches the working directory", () => {
+    expect(extractCommandRefs("rtk rg pattern").searchesWorkingDirectory).toBe(
+      true,
+    );
   });
 });
 
@@ -711,6 +779,21 @@ describe("the tables", () => {
       "time",
       "timeout",
       "xargs",
+    ]);
+  });
+
+  it("rtk subcommands that read a file are exactly these", () => {
+    expect([...RTK_READ_SUBCOMMANDS].sort()).toEqual(["json", "log", "read"]);
+  });
+
+  it("rtk subcommands that run a command are exactly these", () => {
+    expect([...RTK_RUN_SUBCOMMANDS].sort()).toEqual([
+      "bypass",
+      "err",
+      "proxy",
+      "run",
+      "summary",
+      "test",
     ]);
   });
 
