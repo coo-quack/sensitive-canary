@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.17.1 (2026-12-29)
+
+### Maintenance
+
+No rule or hook changes since v0.17.0.
+
+- Build with TypeScript 7.1.2 (#440) and Node.js 26.15.1 (#422, #428, #439)
+- Update pnpm to 12.31.0 (#407, #414, #421, #424, #426, #429, #438, #443), the other development dependencies (#406, #409, #410, #415, #417, #418, #419, #425, #431, #433, #434, #442) and run lock file maintenance (#408, #413, #420, #435)
+- Update github/codeql-action to v4.39.7 (#412, #416, #427, #436), actions/create-github-app-token to v3.5.0 (#411, #441), actions/setup-node to v7.2.0 (#423) and actions/upload-pages-artifact to v5.0.1 (#437)
+
+### Documentation
+
+- Describe the release preparation PR in the release checklist (#432)
+
 ## v0.17.0 (2026-11-15)
 
 ### Features
