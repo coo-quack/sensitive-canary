@@ -5,7 +5,7 @@
 ### Fixes
 
 - Four ways of printing a file were not seen by the PreToolUse hook, though `cat secrets` is blocked for the same file:
-  - `find . -name secrets -exec cat {} +` (and `-execdir`, `-ok`, `-okdir`). The hook evaluates the search and scans the files it would hand over, so `! -name .env` and `-name node_modules -prune -o …` leave out what find leaves out. A search that selects nothing by name or path is read one level down, as `grep -r` is
+  - `find . -name secrets -exec cat {} +` (and `-execdir`, `-ok`, `-okdir`). The hook evaluates the search and scans the files it would hand over, so `! -name .env` and `-name node_modules -prune -o …` leave out what find leaves out. A search that selects nothing by name or path is read one level down, as the hook reads a directory named to `grep -r`
   - A command run by a package runner: `pnpm exec cat secrets`, `bun run cat secrets`, `npx -c "cat secrets"`, `npm exec -c "cat secrets"`
   - `ast-grep` (`sg`), which prints the lines it matches. With no path it searches the working directory, which is checked for an `.env` as for `rg`
   - `cat${IFS}secrets`, where `$IFS` stands for the space

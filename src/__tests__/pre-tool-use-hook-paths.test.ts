@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -483,6 +484,11 @@ describe("pre-tool-use-hook — the files a find hands to a reader", () => {
     write("bin/blob.dat", `${"\0\x01\x02".repeat(2000)}key=${AWS_KEY}`);
     mkdirSync(tree.path("links"));
     symlinkSync(tree.path("a/b/c/deep.txt"), tree.path("links/to-deep"));
+    mkdirSync(tree.path("linked"));
+    symlinkSync(tree.path("a/b/c"), tree.path("linked/dir"));
+    mkdirSync(tree.path("fifo"));
+    execFileSync("mkfifo", [tree.path("fifo/a-pipe")]);
+    write("fifo/b.txt", `key=${AWS_KEY}`);
   });
 
   it.each([
@@ -495,6 +501,9 @@ describe("pre-tool-use-hook — the files a find hands to a reader", () => {
     "find a/*/c -name 'deep*' -exec cat {} +",
     "find env -name '.env' -exec cat {} +",
     "find links -name 'to-*' -exec cat {} +",
+    "find -L links -type f -name 'to-*' -exec cat {} +",
+    "find -L linked -name deep.txt -exec cat {} +",
+    "find fifo -exec cat {} +",
     "find . -name '*.js' -exec cat {} +",
   ])("%s is blocked", (command) => {
     expect(run(command).exitCode).toBe(2);
@@ -509,6 +518,8 @@ describe("pre-tool-use-hook — the files a find hands to a reader", () => {
     "find env/one -type f ! -name '.env*' -exec cat {} +",
     "find links -type f -name 'to-*' -exec cat {} +",
     "find bin -name '*.dat' -exec cat {} +",
+    "find linked -name deep.txt -exec cat {} +",
+    "find fifo -name 'a-*' -exec cat {} +",
     "find missing -name deep.txt -exec cat {} +",
   ])("%s is allowed", (command) => {
     expect(run(command).exitCode).toBe(0);

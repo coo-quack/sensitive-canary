@@ -243,12 +243,7 @@ export function evaluateFind(
         if (entry.path === null) return { canPass: true, canFail: true };
         return known(matchesPattern(node.pattern, entry.path, node.ignoreCase));
       case "type":
-        if (
-          entry.type === "other" ||
-          (entry.type === "l" && search.followsLinks)
-        ) {
-          return { canPass: true, canFail: true };
-        }
+        if (entry.type === "other") return { canPass: true, canFail: true };
         return known(node.types.includes(entry.type));
       case "prune":
         if (certain) prunes = true;

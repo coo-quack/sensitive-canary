@@ -47,6 +47,14 @@ describe("the search a find command describes", () => {
     expect(parse(command)).toBeNull();
   });
 
+  it.each([
+    ["find -L . -exec cat {} +", true],
+    ["find . -follow -exec cat {} +", true],
+    ["find -P . -exec cat {} +", false],
+  ])("%s follows links: %s", (command, follows) => {
+    expect(parse(command)?.followsLinks).toBe(follows);
+  });
+
   it.each(["-exec", "-execdir", "-ok", "-okdir"])("%s is read", (action) => {
     expect(parse(`find . -name f ${action} cat {} \\;`)).not.toBeNull();
   });
@@ -64,6 +72,7 @@ describe("the search a find command describes", () => {
     ["find . -maxdepth 3 -name f -exec cat {} +", 3],
     ["find . -type f -exec cat {} +", 1],
     ["find . ! -name f -exec cat {} +", 1],
+    ["find . -maxdepth 3 -type f -exec cat {} +", 1],
     ["find . -maxdepth 0 -exec cat {} +", 0],
   ])("%s looks %d levels down", (command, depth) => {
     expect(parse(command)?.maxDepth).toBe(depth);
@@ -124,14 +133,10 @@ describe("the files a find command reads", () => {
     expect(reads(command, "./a")).toBe(true);
   });
 
-  it("the type is read, unless the entry's is not known", () => {
+  it("-type is answered, except for an entry of another type", () => {
     expect(reads("find . -type f -exec cat {} +", "./a", "f")).toBe(true);
     expect(reads("find . -type f -exec cat {} +", "./a", "l")).toBe(false);
     expect(reads("find . -type f,l -exec cat {} +", "./a", "l")).toBe(true);
-    expect(reads("find -L . -type f -exec cat {} +", "./a", "l")).toBe(true);
-    expect(reads("find . -follow -type f -exec cat {} +", "./a", "l")).toBe(
-      true,
-    );
     expect(reads("find . -type p -exec cat {} +", "./a", "other")).toBe(true);
   });
 

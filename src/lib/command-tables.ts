@@ -265,6 +265,11 @@ export const PACKAGE_RUNNER_VALUE_FLAGS = new Set([
   "--dir",
   "--prefix",
   "--cwd",
+  "--cache",
+  "--loglevel",
+  "--registry",
+  "--reporter",
+  "--userconfig",
 ]);
 
 // ast-grep prints the lines a pattern matches. `sg` is its short name.

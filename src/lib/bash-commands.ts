@@ -405,7 +405,7 @@ function withCommentsBlanked(command: string): string | null {
 // `$IFS` between two words separates them as a space does: `cat${IFS}f`. In
 // `cat$IFS$9f` the `$9` is an empty parameter that ends the name. A quoted one
 // separates nothing, and reading it as a space as well only adds scanning.
-const IFS_REFERENCE = /\$(?:\{IFS[^}]*\}|IFS(?![A-Za-z0-9_])(?:\$\d)?)/g;
+const IFS_REFERENCE = /\$(?:\{IFS[^}]*\}|IFS(?![A-Za-z0-9_]))(?:\$[\d@*])?/g;
 
 // Everything a Bash command reveals that the hook can inspect before it runs:
 // the files whose contents it may print, and the environment it may expose.
@@ -413,7 +413,8 @@ const IFS_REFERENCE = /\$(?:\{IFS[^}]*\}|IFS(?![A-Za-z0-9_])(?:\$\d)?)/g;
 // The command is read as it always was. When it has a comment, it is read a
 // second time with its comments blanked, and the two readings' refs are
 // merged. The second reading has none of the comment's words, so merging can
-// only add scanning to the first reading's result.
+// only add scanning to the first reading's result. A command that refers to
+// `$IFS` is read again with a space in its place, for the same reason.
 export function extractCommandRefs(command: string, depth = 0): CommandRefs {
   const refs = readCommandLine(command, depth);
 
@@ -433,7 +434,8 @@ export function extractCommandRefs(command: string, depth = 0): CommandRefs {
     dumpsEnvironment: refs.dumpsEnvironment,
     searchesWorkingDirectory: refs.searchesWorkingDirectory,
     lists: refs.lists,
-    finds: refs.finds,
+    // The readings mostly describe the same searches, and each is a walk.
+    finds: [...new Map(refs.finds.map((f) => [JSON.stringify(f), f])).values()],
   };
 }
 
@@ -688,7 +690,7 @@ function collectSegmentRefs(tokens: ShellToken[], depth: number): CommandRefs {
     return refs;
   }
 
-  if (cmd === "find") {
+  if (classifyCommand(cmd).isFind) {
     collectFindRefs(refs, operands, depth);
     return refs;
   }

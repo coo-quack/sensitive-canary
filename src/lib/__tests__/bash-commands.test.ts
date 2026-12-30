@@ -297,6 +297,10 @@ describe("find", () => {
     expect(paths("find . -exec cat secrets.txt \\;")).toEqual(["secrets.txt"]);
   });
 
+  it("a search read twice is walked once", () => {
+    expect(refs("find . -name f -exec cat {} +\n# note").finds).toHaveLength(1);
+  });
+
   it("an environment its -exec prints is a dump", () => {
     expect(refs("find . -exec env \\;").dumpsEnvironment).toBe(true);
     expect(refs("find . -exec printenv KEY \\;").envVars).toEqual(["KEY"]);
@@ -307,6 +311,9 @@ describe("words $IFS separates", () => {
   it.each([
     "cat${IFS}secrets.txt",
     "cat$IFS$9secrets.txt",
+    "cat${IFS}$1secrets.txt",
+    "cat$IFS$@secrets.txt",
+    "cat$IFS$*secrets.txt",
     "cat$IFS'secrets.txt'",
     "cat${IFS%?}secrets.txt",
     "cat${IFS}secrets.txt # note",
@@ -976,11 +983,16 @@ describe("the tables", () => {
       bun: ["run", "x", "exec"],
     });
     expect([...PACKAGE_RUNNER_VALUE_FLAGS].sort()).toEqual([
+      "--cache",
       "--cwd",
       "--dir",
       "--filter",
+      "--loglevel",
       "--package",
       "--prefix",
+      "--registry",
+      "--reporter",
+      "--userconfig",
       "--workspace",
       "-C",
       "-F",

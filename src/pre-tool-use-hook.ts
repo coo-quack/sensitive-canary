@@ -669,15 +669,34 @@ const MAX_FIND_ENTRIES = 50_000;
 function scanFinds(finds: FindSearch[], allowTags: Set<string>): void {
   for (const search of finds) {
     for (const found of filesFound(search)) {
+      if (scanBudgetElapsed() > READ_WINDOW_MS && !isEnvName(found)) continue;
       if (isDirectory(found)) {
         for (const child of filesDirectlyUnder(found)) {
           scanFile(child, allowTags);
         }
-      } else if (isEnvNameOrTarget(found) || !looksBinary(found)) {
+      } else if (
+        isEnvNameOrTarget(found) ||
+        (isRegularFile(found) && !looksBinary(found))
+      ) {
         scanFile(found, allowTags);
       }
     }
   }
+}
+
+// What find's `-type` calls an entry. Under `-L` a link is what it points at,
+// and only a dangling one is still a link.
+function entryType(
+  entry: fs.Dirent,
+  file: string,
+  followsLinks: boolean,
+): FindEntry["type"] {
+  if (entry.isFile()) return "f";
+  if (entry.isDirectory()) return "d";
+  if (!entry.isSymbolicLink()) return "other";
+  if (followsLinks && isDirectory(file)) return "d";
+  if (followsLinks && isRegularFile(file)) return "f";
+  return "l";
 }
 
 function filesFound(search: FindSearch): string[] {
@@ -691,6 +710,7 @@ function filesFound(search: FindSearch): string[] {
     type: FindEntry["type"],
     depth: number,
   ): void => {
+    // find calls the root `.` by that name, not by the directory's own.
     const name = path.basename(written === "." ? "." : file);
     const entry = { name, path: written, type };
     const { reads, prunes } = evaluateFind(search, entry);
@@ -739,13 +759,7 @@ function filesFound(search: FindSearch): string[] {
         directory.written === null
           ? null
           : `${directory.written.replace(/\/$/, "")}/${entry.name}`,
-        entry.isFile()
-          ? "f"
-          : entry.isDirectory()
-            ? "d"
-            : entry.isSymbolicLink()
-              ? "l"
-              : "other",
+        entryType(entry, file, search.followsLinks),
         directory.depth + 1,
       );
     }
