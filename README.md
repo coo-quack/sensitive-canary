@@ -615,7 +615,7 @@ PreToolUse hook
       │     every variable is scanned; os.environ["NAME"] scans NAME
       │  3. command string itself contains secret / PII (e.g. echo AKIA...) → blocked
       │  4. the command is located past any wrapper (sudo, env VAR=1, timeout,
-      │     nice, xargs) and any leading VAR=value assignment
+      │     nice, xargs, rtk) and any leading VAR=value assignment
       │  5. inline scripts (-c, -e, -pe) are parsed and scanned
       │  6. file paths from input redirections, command substitutions and chained
       │     commands are extracted and scanned
