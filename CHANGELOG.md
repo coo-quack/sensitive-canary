@@ -1,10 +1,10 @@
 # Changelog
 
-## Unreleased
+## v0.17.2 (2026-12-30)
 
 ### Fixes
 
-- The PreToolUse hook took [rtk](https://github.com/rtk-ai/rtk), a proxy that filters what other commands print, for an unknown command, so `rtk read secrets` and `rtk cat secrets` printed a file that `cat secrets` is blocked for. The command it stands for is now classified, including one it runs (`rtk run -c "cat f"`), and `rtk env` is scanned as a dump of the environment
+- The PreToolUse hook took [rtk](https://github.com/rtk-ai/rtk), a proxy that filters what other commands print, for an unknown command, so `rtk read secrets` and `rtk cat secrets` printed a file that `cat secrets` is blocked for. The command it stands for is now classified, including one it runs (`rtk run -c "cat f"`), and `rtk env` is scanned as a dump of the environment (#447)
 
 ## v0.17.1 (2026-12-29)
 
