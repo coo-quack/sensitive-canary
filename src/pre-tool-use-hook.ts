@@ -13,6 +13,11 @@ import {
   utf16GuessRuns,
 } from "./lib/encoding.ts";
 import { blockOnUnhandledError } from "./lib/fail-closed.ts";
+import {
+  evaluateFind,
+  type FindEntry,
+  type FindSearch,
+} from "./lib/find-command.ts";
 import { parsePayload, readStdin } from "./lib/hook-payload.ts";
 import {
   allowTagLines,
@@ -652,6 +657,103 @@ function scanPathsLiteralsFirst(
   }
 }
 
+// How many entries one search looks at. A home directory holds millions, and
+// walking them would spend the read window before a file was read. The walk goes
+// level by level, so what is given up is the deepest part of the tree.
+const MAX_FIND_ENTRIES = 50_000;
+
+// Scans the files a `find` hands to a command that reads them. Those it matches
+// were not named one by one, so a binary among them is skipped as one in a swept
+// directory is, and so is anything past the cap on a pattern's matches, `.env`
+// names excepted.
+function scanFinds(finds: FindSearch[], allowTags: Set<string>): void {
+  for (const search of finds) {
+    for (const found of filesFound(search)) {
+      if (isDirectory(found)) {
+        for (const child of filesDirectlyUnder(found)) {
+          scanFile(child, allowTags);
+        }
+      } else if (isEnvNameOrTarget(found) || !looksBinary(found)) {
+        scanFile(found, allowTags);
+      }
+    }
+  }
+}
+
+function filesFound(search: FindSearch): string[] {
+  const found: string[] = [];
+  // `path` is the directory on disk and `written` is how find prints it.
+  const queue: { path: string; written: string | null; depth: number }[] = [];
+
+  const visit = (
+    file: string,
+    written: string | null,
+    type: FindEntry["type"],
+    depth: number,
+  ): void => {
+    const name = path.basename(written === "." ? "." : file);
+    const entry = { name, path: written, type };
+    const { reads, prunes } = evaluateFind(search, entry);
+    const isDir = type === "d";
+    // A directory is read for its files only when the search is for directories
+    // (`-type d -exec grep -r x {} +`). One that matches along with the files is
+    // walked for them below, where the tests that leave a file out still apply.
+    const selected =
+      reads && !(isDir && evaluateFind(search, { ...entry, type: "f" }).reads);
+    if (selected && (found.length < MAX_GLOB_MATCHES || isEnvName(file))) {
+      found.push(file);
+    }
+    if (isDir && !prunes && depth < search.maxDepth) {
+      queue.push({ path: file, written, depth });
+    }
+  };
+
+  for (const root of search.roots) {
+    for (const [i, candidate] of expandCandidate(root).entries()) {
+      const expandedByShell = i > 0 || /^~|^file:|\$/.test(root);
+      const written = expandedByShell ? null : root;
+      if (isDirectory(candidate)) visit(candidate, written, "d", 0);
+      else if (isRegularFile(candidate)) visit(candidate, written, "f", 0);
+    }
+  }
+
+  let entriesSeen = 0;
+  for (let next = 0; next < queue.length; next++) {
+    const directory = queue[next];
+    if (directory === undefined) break;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(directory.path, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const shown = writtenAs.get(directory.path);
+    for (const entry of entries) {
+      entriesSeen++;
+      if (entriesSeen > MAX_FIND_ENTRIES) return found;
+      const file = path.join(directory.path, entry.name);
+      if (shown !== undefined)
+        writtenAs.set(file, path.join(shown, entry.name));
+      visit(
+        file,
+        directory.written === null
+          ? null
+          : `${directory.written.replace(/\/$/, "")}/${entry.name}`,
+        entry.isFile()
+          ? "f"
+          : entry.isDirectory()
+            ? "d"
+            : entry.isSymbolicLink()
+              ? "l"
+              : "other",
+        directory.depth + 1,
+      );
+    }
+    if (scanBudgetElapsed() > READ_WINDOW_MS) return found;
+  }
+  return found;
+}
+
 // The names in the lists a command reads (`tar -T`, `rsync --files-from`): each
 // line of a list is a source, resolved against each of the list's directories.
 // The list is read the way a file is read: a regular file only, and only its head,
@@ -1102,6 +1204,7 @@ async function main(raw: string): Promise<void> {
       [...refs.paths, ...listedSources(refs.lists)],
       allowTags,
     );
+    scanFinds(refs.finds, allowTags);
     // `rg PATTERN` and `grep -r PATTERN` name nothing and print from the working
     // directory. Judged on names alone, for the reason set out where the same
     // thing is done for the search tools.
@@ -1145,6 +1248,7 @@ async function main(raw: string): Promise<void> {
           onlyExisting: true,
         },
       );
+      scanFinds(refs.finds, allowTags);
 
       // Code reaches the environment in its own language:
       // `print(os.environ)` prints every value as `env` does.

@@ -1,7 +1,7 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import {
   AWS_KEY,
   runBashHook,
@@ -457,5 +457,83 @@ describe("pre-tool-use-hook — Bash tool (file-reading commands)", () => {
       transcriptPath: transcript,
     });
     expect(exitCode).toBe(0);
+  });
+});
+
+// The walk behind `find … -exec cat {} +`. Which files a search takes is tested
+// beside the parser; these are what needs a tree on disk.
+describe("pre-tool-use-hook — the files a find hands to a reader", () => {
+  const tree = useFixtureDir("find");
+  const write = (name: string, content: string): void => {
+    mkdirSync(join(tree.path(name), ".."), { recursive: true });
+    tree(name, content);
+  };
+  const run = (command: string, env?: Record<string, string>) =>
+    runBashHook(command, {
+      cwd: tree.path(),
+      ...(env === undefined ? {} : { env }),
+    });
+
+  beforeAll(() => {
+    write("a/b/c/deep.txt", `key=${AWS_KEY}`);
+    write("a/b/c/clean.txt", "nothing here");
+    write("node_modules/x/k.js", `key=${AWS_KEY}`);
+    write("src/ok.js", "nothing here");
+    write("env/one/.env", "DEBUG=true");
+    write("bin/blob.dat", `${"\0\x01\x02".repeat(2000)}key=${AWS_KEY}`);
+    mkdirSync(tree.path("links"));
+    symlinkSync(tree.path("a/b/c/deep.txt"), tree.path("links/to-deep"));
+  });
+
+  it.each([
+    "find . -name deep.txt -exec cat {} \\;",
+    "find a -type f -name 'd*' -exec sh -c 'cat \"$1\"' _ {} +",
+    "find a/ -path 'a/b/*' -exec cat {} +",
+    "find a/b/c/deep.txt -exec cat {} +",
+    "find a/b/c -type f -exec cat {} +",
+    "find a/b -type d -name c -exec grep -r key {} +",
+    "find a/*/c -name 'deep*' -exec cat {} +",
+    "find env -name '.env' -exec cat {} +",
+    "find links -name 'to-*' -exec cat {} +",
+    "find . -name '*.js' -exec cat {} +",
+  ])("%s is blocked", (command) => {
+    expect(run(command).exitCode).toBe(2);
+  });
+
+  it.each([
+    "find . -name clean.txt -exec cat {} +",
+    "find . -maxdepth 2 -name deep.txt -exec cat {} +",
+    "find . -name deep.txt -exec wc -l {} +",
+    "find . -name node_modules -prune -o -name '*.js' -exec cat {} +",
+    "find . -name '*.js' ! -path '*/node_modules/*' -exec cat {} +",
+    "find env/one -type f ! -name '.env*' -exec cat {} +",
+    "find links -type f -name 'to-*' -exec cat {} +",
+    "find bin -name '*.dat' -exec cat {} +",
+    "find missing -name deep.txt -exec cat {} +",
+  ])("%s is allowed", (command) => {
+    expect(run(command).exitCode).toBe(0);
+  });
+
+  it("a search that selects no name is read one level down", () => {
+    expect(run("find a/b -type f -exec cat {} +").exitCode).toBe(0);
+  });
+
+  it("a file under a variable is shown under its name", () => {
+    const { exitCode, stderr } = run(
+      'find "$TREE_ROOT" -name deep.txt -exec cat {} +',
+      { TREE_ROOT: tree.path("a") },
+    );
+    expect(exitCode).toBe(2);
+    expect(stderr).toContain("$TREE_ROOT/b/c/deep.txt");
+    expect(stderr).not.toContain(tree.path("a"));
+  });
+
+  it("a tool that runs a command is walked for too", () => {
+    const { exitCode } = runToolHook(
+      "mcp__shell__run",
+      { command: "find . -name deep.txt -exec cat {} +" },
+      { cwd: tree.path() },
+    );
+    expect(exitCode).toBe(2);
   });
 });

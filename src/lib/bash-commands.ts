@@ -8,11 +8,15 @@
 import path from "node:path";
 import {
   ARGUMENT_ONLY_COMMANDS,
+  AST_GREP_OTHER_SUBCOMMANDS,
+  AST_GREP_SEARCH_SUBCOMMANDS,
+  AST_GREP_VALUE_FLAGS,
   asksForRecursion,
   type CommandRefs,
   classifyCommand,
   commandName,
   editsInPlace,
+  emptyRefs,
   GIT_GLOBAL_FLAGS_WITH_OPERAND,
   GREP_FAMILY,
   gitLineRangeFile,
@@ -22,6 +26,8 @@ import {
   type ListedFiles,
   MAX_NESTING_DEPTH,
   mergeRefs,
+  PACKAGE_RUNNER_VALUE_FLAGS,
+  PACKAGE_RUNNERS,
   POSIX_SHELLS,
   patternSupplyingFlag,
   RECURSIVE_BY_DEFAULT,
@@ -32,6 +38,7 @@ import {
   WRAPPER_COMMANDS,
   WRITE_TARGET_FLAGS,
 } from "./command-tables.ts";
+import { parseFind } from "./find-command.ts";
 import { addProgramEnvironment } from "./program-environment.ts";
 import {
   blankComments,
@@ -77,19 +84,78 @@ function findCommand(tokens: ShellToken[], from = 0): FoundCommand {
   }
 
   const leadName = commandName(tokens[lead]?.value ?? "");
-  if (leadName === "rtk") return findRtkCommand(tokens, lead);
+  const handed = findHandedCommand(tokens, lead, leadName);
+  if (handed !== null) return handed;
   if (!WRAPPER_COMMANDS.has(leadName)) return { start: lead, name: leadName };
 
   for (let i = lead + 1; i < tokens.length; i++) {
     const tok = tokens[i];
     if (tok === undefined || isNonCommandToken(tok)) continue;
     const name = commandName(tok.value);
-    if (name === "rtk") return findRtkCommand(tokens, i);
+    const handed = findHandedCommand(tokens, i, name);
+    if (handed !== null) return handed;
     if (isWrapperTarget(name) || ARGUMENT_ONLY_COMMANDS.has(name)) {
       return { start: i, name };
     }
   }
   return { start: lead, name: leadName };
+}
+
+// The command that the one at `index` hands on to, when `name` is one whose own
+// arguments are known, or null.
+function findHandedCommand(
+  tokens: ShellToken[],
+  index: number,
+  name: string,
+): FoundCommand | null {
+  if (name === "rtk") return findRtkCommand(tokens, index);
+  if (Object.hasOwn(PACKAGE_RUNNERS, name)) {
+    return findPackageRunnerCommand(tokens, index, name);
+  }
+  return null;
+}
+
+// The command a package runner runs: `pnpm exec cat f`, `bun run cat f`. A
+// command line in one word is read as `eval` reads it: `npx -c "cat f"`,
+// `bun exec "cat f"`. Null when no command follows, and for `bun run -e`, which
+// is bun's own inline code.
+function findPackageRunnerCommand(
+  tokens: ShellToken[],
+  index: number,
+  name: string,
+): FoundCommand | null {
+  const wordAfter = (from: number): number => {
+    let at = leadCommandIndex(tokens, from);
+    while (PACKAGE_RUNNER_VALUE_FLAGS.has(tokens[at - 1]?.value ?? "")) {
+      at = leadCommandIndex(tokens, at + 1);
+    }
+    return at;
+  };
+
+  let start = index;
+  const subcommands = PACKAGE_RUNNERS[name] ?? [];
+  if (subcommands.length > 0) {
+    start = wordAfter(index + 1);
+    if (!subcommands.includes(tokens[start]?.value ?? "")) return null;
+  }
+
+  const inner = wordAfter(start + 1);
+  const flags = tokens.slice(start + 1, inner === -1 ? undefined : inner);
+  if (name === "bun" && flags.some((t) => isInlineCodeFlag(name, t.value))) {
+    return null;
+  }
+  if (
+    flags.some((t) => /^(?:-c|--call)(?:=|$)/.test(t.value)) ||
+    isCommandLine(tokens[inner])
+  ) {
+    return { start, name: "eval" };
+  }
+  return inner === -1 ? null : findCommand(tokens, inner);
+}
+
+// Whether a single word holds a command line rather than a command's name.
+function isCommandLine(token: ShellToken | undefined): boolean {
+  return /[\s;&|<>()]/.test(token?.value ?? "");
 }
 
 // The command that the `rtk` at `index` stands for. A reading subcommand is
@@ -110,7 +176,7 @@ function findRtkCommand(tokens: ShellToken[], index: number): FoundCommand {
   const flags = tokens.slice(start + 1, inner === -1 ? undefined : inner);
   const inOneWord =
     inner === -1 ||
-    /[\s;&|<>()]/.test(tokens[inner]?.value ?? "") ||
+    isCommandLine(tokens[inner]) ||
     flags.some((t) => /^(?:-c|--command|--shell)(?:=|$)/.test(t.value));
   return inOneWord ? { start, name: "eval" } : findCommand(tokens, inner);
 }
@@ -336,6 +402,11 @@ function withCommentsBlanked(command: string): string | null {
   return findComments(command).length > 0 ? blankComments(command) : null;
 }
 
+// `$IFS` between two words separates them as a space does: `cat${IFS}f`. In
+// `cat$IFS$9f` the `$9` is an empty parameter that ends the name. A quoted one
+// separates nothing, and reading it as a space as well only adds scanning.
+const IFS_REFERENCE = /\$(?:\{IFS[^}]*\}|IFS(?![A-Za-z0-9_])(?:\$\d)?)/g;
+
 // Everything a Bash command reveals that the hook can inspect before it runs:
 // the files whose contents it may print, and the environment it may expose.
 //
@@ -349,24 +420,26 @@ export function extractCommandRefs(command: string, depth = 0): CommandRefs {
   const blanked = withCommentsBlanked(command);
   if (blanked !== null) mergeRefs(refs, readCommandLine(blanked, depth));
 
+  for (const reading of [command, blanked]) {
+    const split = reading?.replace(IFS_REFERENCE, " ");
+    if (split !== undefined && split !== reading) {
+      mergeRefs(refs, readCommandLine(split, depth));
+    }
+  }
+
   return {
     paths: [...new Set(refs.paths)],
     envVars: [...new Set(refs.envVars)],
     dumpsEnvironment: refs.dumpsEnvironment,
     searchesWorkingDirectory: refs.searchesWorkingDirectory,
     lists: refs.lists,
+    finds: refs.finds,
   };
 }
 
 // One reading of a command line, as extractCommandRefs has always made it.
 function readCommandLine(command: string, depth: number): CommandRefs {
-  const refs: CommandRefs = {
-    paths: [],
-    envVars: [],
-    dumpsEnvironment: false,
-    searchesWorkingDirectory: false,
-    lists: [],
-  };
+  const refs: CommandRefs = emptyRefs();
 
   if (depth > MAX_NESTING_DEPTH) return refs;
 
@@ -563,13 +636,7 @@ function readProgram(
 // File paths one segment of a command line may print, plus anything found inside
 // inline program text it carries.
 function collectSegmentRefs(tokens: ShellToken[], depth: number): CommandRefs {
-  const refs: CommandRefs = {
-    paths: [],
-    envVars: [],
-    dumpsEnvironment: false,
-    searchesWorkingDirectory: false,
-    lists: [],
-  };
+  const refs: CommandRefs = emptyRefs();
 
   const { start, name: cmd } = findCommand(tokens);
   const cmdToken = tokens[start];
@@ -621,13 +688,25 @@ function collectSegmentRefs(tokens: ShellToken[], depth: number): CommandRefs {
     return refs;
   }
 
+  if (cmd === "find") {
+    collectFindRefs(refs, operands, depth);
+    return refs;
+  }
+
+  if (classifyCommand(cmd).isAstGrep) {
+    const searched = astGrepPaths(operands);
+    refs.paths.push(...(searched ?? []));
+    refs.searchesWorkingDirectory = searched?.length === 0;
+    return refs;
+  }
+
   // `eval 'cat secrets'` is a command line in a single word, the same shape
   // `env -S` carries. Stepping past `eval` finds that word as the command name,
   // which classifies as nothing at all.
   if (cmd === "eval") {
     for (const operand of operands) {
       if (operand.redirect) continue;
-      const script = operand.value.replace(/^--command=/, ""); // rtk run
+      const script = operand.value.replace(/^--(?:command|call)=/, ""); // rtk run, npx
       mergeRefs(refs, extractCommandRefs(script, depth + 1));
       refs.paths.push(...extractQuotedLiterals(script));
     }
@@ -827,6 +906,52 @@ function collectSegmentRefs(tokens: ShellToken[], depth: number): CommandRefs {
   }
 
   return refs;
+}
+
+// What a `find` reads through its `-exec`: whatever the command there would read
+// on its own, and the files found when it reads those. They reach it as `{}`, or
+// as a parameter of an inline script (`sh -c 'cat "$1"' _ {}`).
+function collectFindRefs(
+  refs: CommandRefs,
+  operands: ShellToken[],
+  depth: number,
+): void {
+  const search = parseFind(wordsOf(operands), (command) => {
+    const environment = inspectEnvironmentCommand(command);
+    if (environment.dumps) refs.dumpsEnvironment = true;
+    refs.envVars.push(...environment.named);
+
+    const inner = collectSegmentRefs(command, depth);
+    const named = inner.paths.filter((p) => !p.includes("{}"));
+    const readsFound =
+      named.length < inner.paths.length || named.some((p) => p.includes("$"));
+    mergeRefs(refs, { ...inner, paths: named });
+    return readsFound;
+  });
+  if (search !== null) refs.finds.push(search);
+}
+
+// The paths an ast-grep command searches, or null when it prints no source:
+// another subcommand, or `-U`, which writes the matches back.
+function astGrepPaths(operands: ShellToken[]): string[] | null {
+  const words = wordsOf(operands);
+  const subcommand = words[0]?.value ?? "";
+  if (AST_GREP_OTHER_SUBCOMMANDS.has(subcommand)) return null;
+
+  const paths: string[] = [];
+  let optionsEnded = false;
+  for (
+    let i = AST_GREP_SEARCH_SUBCOMMANDS.has(subcommand) ? 1 : 0;
+    i < words.length;
+    i++
+  ) {
+    const value = words[i]?.value ?? "";
+    if (optionsEnded || !value.startsWith("-")) paths.push(value);
+    else if (value === "--") optionsEnded = true;
+    else if (value === "-U" || value === "--update-all") return null;
+    else if (AST_GREP_VALUE_FLAGS.has(value)) i++;
+  }
+  return paths;
 }
 
 // ── Copies and archives ─────────────────────────────────────────────────────
