@@ -7,6 +7,7 @@
 // beside it — a generated case cannot notice a deletion.
 
 import path from "node:path";
+import type { FindSearch } from "./find-command.ts";
 import type { ShellToken } from "./shell.ts";
 
 // Commands that write the contents of every non-flag argument to stdout.
@@ -238,6 +239,100 @@ export const RTK_RUN_SUBCOMMANDS = new Set([
   "summary",
 ]);
 
+// Package runners, each with the subcommands that run the command after them;
+// none for a runner that takes the command straight after its flags. A script or
+// package of the same name is run instead when there is one, which the hook
+// cannot tell, so the command is taken for the one it is named after.
+export const PACKAGE_RUNNERS: Record<string, string[]> = {
+  npx: [],
+  pnpx: [],
+  bunx: [],
+  npm: ["exec", "x"],
+  pnpm: ["exec", "dlx"],
+  yarn: ["exec", "dlx"],
+  bun: ["run", "x", "exec"],
+};
+
+// Package runner flags whose separate value would be taken for the command.
+export const PACKAGE_RUNNER_VALUE_FLAGS = new Set([
+  "-p",
+  "--package",
+  "-w",
+  "--workspace",
+  "-F",
+  "--filter",
+  "-C",
+  "--dir",
+  "--prefix",
+  "--cwd",
+  "--cache",
+  "--loglevel",
+  "--registry",
+  "--reporter",
+  "--userconfig",
+]);
+
+// Package runner flags whose value is the directory the command runs in. npm's
+// `--prefix` is not one: `npm --prefix dir exec` runs where it is started.
+export const PACKAGE_RUNNER_DIRECTORY_FLAGS: Record<string, string[]> = {
+  pnpm: ["-C", "--dir"],
+  pnpx: ["-C", "--dir"],
+  yarn: ["--cwd"],
+  bun: ["--cwd"],
+};
+
+// ast-grep prints the lines a pattern matches. `sg` is its short name.
+export const AST_GREP_COMMANDS = new Set(["ast-grep", "sg"]);
+
+// The ast-grep subcommands that search. With neither, `run` is implied.
+export const AST_GREP_SEARCH_SUBCOMMANDS = new Set(["run", "scan"]);
+export const AST_GREP_OTHER_SUBCOMMANDS = new Set([
+  "completions",
+  "help",
+  "lsp",
+  "new",
+  "outline",
+  "test",
+]);
+
+// ast-grep flags with a separate value, which is not a path it searches. One
+// missing here has its value taken for a path, and a search that names no other
+// path is then not seen to search the working directory.
+export const AST_GREP_VALUE_FLAGS = new Set([
+  "-A",
+  "--after",
+  "-B",
+  "--before",
+  "-C",
+  "--context",
+  "-c",
+  "--config",
+  "--color",
+  "--custom-languages",
+  "--filter",
+  "--format",
+  "--globs",
+  "--heading",
+  "--inline-rules",
+  "--inspect",
+  "-j",
+  "--threads",
+  "-k",
+  "--kind",
+  "-l",
+  "--lang",
+  "--min-severity",
+  "--no-ignore",
+  "-p",
+  "--pattern",
+  "-r",
+  "--report-style",
+  "--rewrite",
+  "--rule",
+  "--selector",
+  "--strictness",
+]);
+
 // Interpreters that accept inline program text, which is scanned both as a
 // nested command line and for quoted path literals.
 export const INLINE_CODE_COMMANDS = new Set([
@@ -423,6 +518,10 @@ export const MAX_NESTING_DEPTH = 4;
 export interface CommandRefs {
   // File paths whose contents the command may write to stdout.
   paths: string[];
+  // Those of `paths` a command also reads the files in when it is handed a
+  // directory: `grep -r x f`, not `cat f`. Only what a `find` hands over is held
+  // to this; a directory named outright is read whatever the command is.
+  directories: string[];
   // Environment variables the command names explicitly.
   envVars: string[];
   // Whether the command dumps the whole environment (bare `env` / `printenv`,
@@ -433,10 +532,28 @@ export interface CommandRefs {
   // names nothing, so there is no operand to collect and the whole tree it
   // prints from went unscanned.
   searchesWorkingDirectory: boolean;
+  // The same for a search a package runner starts in another directory.
+  searchedDirectories: string[];
   // Files a copy or an archive is told to read by a list (`tar -T`,
   // `rsync --files-from`). The hook reads each list and takes the names in it as
   // sources, resolved against each of `dirs`.
   lists: ListedFiles[];
+  // Searches whose `-exec` reads what they find (`find . -name f -exec cat {} +`).
+  // The hook walks each one's roots for the files.
+  finds: FindSearch[];
+}
+
+export function emptyRefs(): CommandRefs {
+  return {
+    paths: [],
+    directories: [],
+    envVars: [],
+    dumpsEnvironment: false,
+    searchesWorkingDirectory: false,
+    searchedDirectories: [],
+    lists: [],
+    finds: [],
+  };
 }
 
 // A file that names other files, one per line, and the directories its names are
@@ -477,17 +594,41 @@ export function asksForRecursion(operands: ShellToken[]): boolean {
   return false;
 }
 
+// Commands that read the files in a directory only when a flag asks them to.
+const RECURSIVE_WHEN_ASKED = new Set([
+  ...GREP_FAMILY,
+  "cp",
+  "diff",
+  "rsync",
+  "zip",
+]);
+
+// Whether a command handed a directory reads the files in it.
+export function readsDirectories(cmd: string, operands: ShellToken[]): boolean {
+  const { isAstGrep, isGit } = classifyCommand(cmd);
+  if (isAstGrep || isGit) return true;
+  if (RECURSIVE_BY_DEFAULT.has(cmd) || TAR_COMMANDS.has(cmd)) return true;
+  if (!RECURSIVE_WHEN_ASKED.has(cmd)) return false;
+  const archives =
+    (cmd === "cp" || cmd === "rsync") &&
+    operands.some((t) => /^(?:-[A-Za-z]*a[A-Za-z]*|--archive)$/.test(t.value));
+  return archives || asksForRecursion(operands);
+}
+
 // Fold one set of refs into another. A command line yields refs from several
 // places — its substitutions, each of its segments, the inline code it carries,
 // an `env -S` string — and combining them is the same three lines each time,
 // which is how it came to be written out three times with a closure alongside.
 export function mergeRefs(into: CommandRefs, refs: CommandRefs): void {
   into.paths.push(...refs.paths);
+  into.directories.push(...refs.directories);
   into.envVars.push(...refs.envVars);
   into.dumpsEnvironment = into.dumpsEnvironment || refs.dumpsEnvironment;
   into.searchesWorkingDirectory =
     into.searchesWorkingDirectory || refs.searchesWorkingDirectory;
+  into.searchedDirectories.push(...refs.searchedDirectories);
   into.lists.push(...refs.lists);
+  into.finds.push(...refs.finds);
 }
 
 // What this hook knows about how a command treats its operands.
@@ -510,6 +651,10 @@ export interface CommandBehaviour {
   isGit: boolean;
   // `dd if=<file>` names its input in an assignment-style operand.
   isDd: boolean;
+  // `find … -exec <command> {} ;`.
+  isFind: boolean;
+  // Every operand after the subcommand is a path searched.
+  isAstGrep: boolean;
 }
 
 // Single place where a command name becomes a behaviour, so a name added to one
@@ -543,6 +688,8 @@ export function classifyCommand(cmd: string): CommandBehaviour {
     writesArchive: ARCHIVE_WRITING_COMMANDS.has(cmd),
     isGit: cmd === "git",
     isDd: cmd === "dd",
+    isFind: cmd === "find",
+    isAstGrep: AST_GREP_COMMANDS.has(cmd),
   };
 }
 

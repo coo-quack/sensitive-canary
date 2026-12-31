@@ -17,6 +17,10 @@ import { extractCommandRefs } from "../bash-commands.ts";
 import {
   ARCHIVE_WRITING_COMMANDS,
   ARGUMENT_ONLY_COMMANDS,
+  AST_GREP_COMMANDS,
+  AST_GREP_OTHER_SUBCOMMANDS,
+  AST_GREP_SEARCH_SUBCOMMANDS,
+  AST_GREP_VALUE_FLAGS,
   COPY_COMMANDS,
   COUNT_ONLY_COMMANDS,
   commandName,
@@ -25,6 +29,9 @@ import {
   GIT_READ_SUBCOMMANDS,
   INLINE_CODE_COMMANDS,
   INLINE_CODE_READS_OPERANDS,
+  PACKAGE_RUNNER_DIRECTORY_FLAGS,
+  PACKAGE_RUNNER_VALUE_FLAGS,
+  PACKAGE_RUNNERS,
   PATTERN_OR_SCRIPT_FIRST_COMMANDS,
   POSIX_SHELLS,
   RTK_READ_SUBCOMMANDS,
@@ -34,6 +41,7 @@ import {
   WRAPPER_COMMANDS,
   WRITE_TARGET_FLAGS,
 } from "../command-tables.ts";
+import { evaluateFind } from "../find-command.ts";
 
 const paths = (command: string): string[] => extractCommandRefs(command).paths;
 
@@ -165,6 +173,296 @@ describe("rtk", () => {
       true,
     );
   });
+});
+
+describe("package runners", () => {
+  const spellings = Object.entries(PACKAGE_RUNNERS).flatMap(([name, subs]) =>
+    subs.length === 0 ? [name] : subs.map((sub) => `${name} ${sub}`),
+  );
+
+  it.each(spellings)("%s is judged by the command it runs", (runner) => {
+    expect(paths(`${runner} cat secrets.txt`)).toEqual(["secrets.txt"]);
+    expect(paths(`${runner} -- cat secrets.txt`)).toEqual(["secrets.txt"]);
+    expect(paths(`${runner} "cat secrets.txt"`)).toContain("secrets.txt");
+    expect(paths(`sudo ${runner} cat secrets.txt`)).toEqual(["secrets.txt"]);
+    expect(paths(`${runner} ls secrets.txt`)).toEqual([]);
+    expect(paths(runner)).toEqual([]);
+    expect(extractCommandRefs(`${runner} env`).dumpsEnvironment).toBe(true);
+  });
+
+  it.each([...PACKAGE_RUNNER_VALUE_FLAGS])(
+    "the value of %s is not the command",
+    (flag) => {
+      const moves = PACKAGE_RUNNER_DIRECTORY_FLAGS["pnpm"]?.includes(flag);
+      expect(paths(`pnpm ${flag} x exec cat secrets.txt`)).toEqual([
+        moves ? "x/secrets.txt" : "secrets.txt",
+      ]);
+      expect(paths(`npx ${flag} x cat secrets.txt`)).toEqual(["secrets.txt"]);
+    },
+  );
+
+  it.each(
+    Object.entries(PACKAGE_RUNNER_DIRECTORY_FLAGS).flatMap(([name, flags]) => {
+      const [sub = ""] = PACKAGE_RUNNERS[name] ?? [];
+      return flags.map((flag) => [name, flag, sub]);
+    }),
+  )("%s %s sets where the command runs", (name, flag, sub) => {
+    expect(paths(`${name} ${flag} d ${sub} cat f`)).toEqual(["d/f"]);
+    expect(paths(`${name} ${flag}=d ${sub} cat f`)).toEqual(["d/f"]);
+    expect(paths(`${name} ${flag} a ${flag} d ${sub} cat f`)).toEqual(["d/f"]);
+  });
+
+  it.each([
+    ["pnpm -C d exec cat /abs/f", ["/abs/f"]],
+    ["pnpm -C d exec cat ~/f", ["~/f"]],
+    ["pnpm -C d exec cat $D/f", ["$D/f", "d/$D/f"]],
+    ["pnpm -C d exec 'cat f'", ["d/f"]],
+    ["pnpm -C d exec cat f < in.txt", ["d/f", "in.txt"]],
+    ["pnpm -C d exec wc -l < in.txt", []],
+    ["pnpm -C > out.txt d exec cat f", ["d/f"]],
+    ["pnpm -C a exec pnpm -C b exec cat f", ["a/b/f"]],
+    ["npm --prefix d exec cat f", ["f"]],
+  ])("%j reads %j", (command, read) => {
+    expect(paths(command)).toEqual(read);
+  });
+
+  it("a search with no path is of that directory", () => {
+    const { paths, searchesWorkingDirectory, searchedDirectories } =
+      extractCommandRefs("pnpm -C a exec pnpm -C b exec rg key");
+    expect(paths).toEqual([]);
+    expect(searchesWorkingDirectory).toBe(false);
+    expect(searchedDirectories).toEqual(["a/b"]);
+  });
+
+  it("a list and a search are taken from there too", () => {
+    const { lists, finds } = extractCommandRefs(
+      "pnpm -C d exec tar -cf o.tar -T list; pnpm -C d exec find . -exec cat {} +",
+    );
+    expect(lists).toEqual([{ file: "d/list", dirs: ["d"] }]);
+    expect(finds.map((f) => [f.directory, f.roots])).toEqual([["d", ["."]]]);
+  });
+
+  it.each([
+    "npx -c 'cat secrets.txt'",
+    "npx --call 'cat secrets.txt'",
+    "npx --call='cat secrets.txt'",
+    "npm exec -c 'cat secrets.txt'",
+    "pnpm -c exec 'cat secrets.txt'",
+    "npx rtk read secrets.txt",
+  ])("%j reads the file", (command) => {
+    expect(paths(command)).toContain("secrets.txt");
+  });
+
+  it.each([
+    "npm run build secrets.txt",
+    "npm install cat secrets.txt",
+    "npx vitest run cat secrets.txt",
+    "bun run build.ts secrets.txt",
+    "bun test cat secrets.txt",
+  ])("%j does not read the file", (command) => {
+    expect(paths(command)).toEqual([]);
+  });
+
+  it("bun's own inline code is still read as code", () => {
+    const { dumpsEnvironment } = extractCommandRefs(
+      "bun run -e 'console.log(process.env)'",
+    );
+    expect(dumpsEnvironment).toBe(true);
+  });
+});
+
+describe("ast-grep", () => {
+  const refs = extractCommandRefs;
+
+  it.each([...AST_GREP_COMMANDS])("%s names the paths it searches", (cmd) => {
+    expect(paths(`${cmd} -p foo a.ts b.ts`)).toEqual(["a.ts", "b.ts"]);
+    expect(paths(`${cmd} -p foo -- -a.ts`)).toEqual(["-a.ts"]);
+    expect(paths(`sudo ${cmd} --pattern=foo a.ts`)).toEqual(["a.ts"]);
+    expect(refs(`${cmd} -p foo`).searchesWorkingDirectory).toBe(true);
+    expect(refs(`${cmd} -p foo a.ts`).searchesWorkingDirectory).toBe(false);
+  });
+
+  it.each([...AST_GREP_SEARCH_SUBCOMMANDS])("%s is a search", (sub) => {
+    expect(paths(`ast-grep ${sub} -p foo a.ts`)).toEqual(["a.ts"]);
+    expect(paths(`ast-grep -p foo ${sub}`)).toEqual([sub]);
+  });
+
+  it.each([...AST_GREP_OTHER_SUBCOMMANDS])("%s prints no source", (sub) => {
+    expect(paths(`ast-grep ${sub} a.ts`)).toEqual([]);
+    expect(refs(`ast-grep ${sub}`).searchesWorkingDirectory).toBe(false);
+  });
+
+  it.each([...AST_GREP_VALUE_FLAGS])("the value of %s is no path", (flag) => {
+    expect(paths(`ast-grep ${flag} value a.ts`)).toEqual(["a.ts"]);
+  });
+
+  it.each(["-U", "--update-all"])("%s writes the matches back", (flag) => {
+    expect(paths(`ast-grep -p a -r b ${flag} a.ts`)).toEqual([]);
+  });
+
+  it.each(["-c x.yml", "--config x.yml", "--config=x.yml"])(
+    "%s may come before the subcommand",
+    (config) => {
+      expect(refs(`ast-grep ${config} scan`).searchesWorkingDirectory).toBe(
+        true,
+      );
+      expect(paths(`ast-grep ${config} scan a.ts`)).toEqual(["a.ts"]);
+      expect(paths(`ast-grep ${config} test a.ts`)).toEqual([]);
+    },
+  );
+
+  it("--stdin searches what is redirected into it", () => {
+    const { paths, searchesWorkingDirectory } = refs(
+      "ast-grep -p foo --stdin < a.ts",
+    );
+    expect(paths).toEqual(["a.ts"]);
+    expect(searchesWorkingDirectory).toBe(false);
+  });
+});
+
+describe("find", () => {
+  const refs = extractCommandRefs;
+  const readsFound = (command: string): boolean =>
+    refs(command).finds.length > 0;
+
+  it.each([
+    "find . -name f -exec cat {} \\;",
+    "find . -name f -exec cat {} +",
+    "find . -name f -exec sudo cat {} +",
+    "find . -name f -exec grep -H key {} /dev/null \\;",
+    "find . -name f -exec cp {} /tmp/x \\;",
+    "find . -name f -exec dd if={} \\;",
+    "find . -name f -exec sh -c 'cat {}' \\;",
+    "find . -name f -exec sh -c 'cat \"$1\"' _ {} \\;",
+    "find . -name f -exec sh -c 'for f; do cat \"$f\"; done' _ {} +",
+    "find . -name f -exec cat {} + > out.txt",
+    "find . -name f -exec cat {} + | head",
+    "sudo find . -name f -exec cat {} +",
+    "rtk run find . -name f -exec cat {} +",
+    "echo $(find . -name f -exec cat {} +)",
+  ])("%j reads what it finds", (command) => {
+    expect(readsFound(command)).toBe(true);
+    expect(paths(command).filter((p) => p.includes("{}"))).toEqual([]);
+  });
+
+  it.each([
+    "find . -name f",
+    "find . -name f -exec wc -l {} +",
+    "find . -name f -exec rm {} \\;",
+    "find . -name f -exec sed -i s/a/b/ {} +",
+    "find . -name f -exec cat other.txt \\;",
+    "echo find . -name f -exec cat {} +",
+  ])("%j does not", (command) => {
+    expect(readsFound(command)).toBe(false);
+  });
+
+  it("a file its -exec names is read whatever is found", () => {
+    expect(paths("find . -exec cat secrets.txt \\;")).toEqual(["secrets.txt"]);
+  });
+
+  it("a search read twice is walked once", () => {
+    expect(refs("find . -name f -exec cat {} +\n# note").finds).toHaveLength(1);
+  });
+
+  it("a file redirected into it is read by its -exec", () => {
+    expect(paths("find . -name f -exec cat - \\; < in.txt")).toEqual([
+      "in.txt",
+    ]);
+  });
+
+  it.each(["-execdir", "-okdir"])(
+    "a file %s names is beside what is found",
+    (action) => {
+      const command = `find . -name f ${action} cat g /abs/g ~/g \\;`;
+      expect(paths(command)).toEqual(["/abs/g", "~/g"]);
+      expect(refs(command).finds).toHaveLength(1);
+      const search = refs(`find . -name f ${action} rg key \\;`);
+      expect(search.searchesWorkingDirectory).toBe(false);
+      expect(search.finds).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ["grep -r key {}", true],
+    ["grep key {}", false],
+    ["rg key {}", true],
+    ["ast-grep -p key {}", true],
+    ["git grep key {}", true],
+    ["cat {}", false],
+    ["cp -r {} /tmp/x", true],
+    ["cp -a {} /tmp/x", true],
+    ["cp {} /tmp/x", false],
+    ["tar -cf x.tar {}", true],
+    ["zip -r x.zip {}", true],
+    ["sh -c 'grep -r key \"$1\"' _ {}", true],
+    ["sh -c 'cat \"$1\"' _ {}", false],
+    ["sh -c 'cat \"$1\"/*' _ {}", true],
+    ["sh -c 'cat {}/*'", true],
+    ["cat {}/f", false],
+    ["cat {} $1/f", false],
+  ])("%j reads the files in a directory: %s", (command, reads) => {
+    const [search] = refs(`find . -exec ${command} \\;`).finds;
+    if (search === undefined) throw new Error("no search");
+    const entry = { name: "d", path: "./d", type: "d" } as const;
+    expect(evaluateFind(search, entry).directories).toBe(reads);
+  });
+
+  it.each([
+    ["cat {}", true, []],
+    ["cat ./{}", true, []],
+    ["cat {}.bak", false, ["{}.bak"]],
+    ["cat {}/f", false, ["{}/f"]],
+    ["sh -c 'cat \"$f\"' _ {}", true, []],
+    ["sudo sh -c 'cat \"$1\"' _ {}", true, []],
+  ])(
+    "%j reads what is found: %s, and beside it: %j",
+    (command, found, files) => {
+      const [search] = refs(`find . -exec ${command} \\;`).finds;
+      if (search === undefined) throw new Error("no search");
+      const entry = { name: "f", path: "./f", type: "f" } as const;
+      const reads = evaluateFind(search, entry);
+      expect(reads.found).toBe(found);
+      expect(reads.beside.map(({ file }) => file)).toEqual(files);
+    },
+  );
+
+  it("a variable outside a script is not what is found", () => {
+    const { paths, finds } = refs("find . -name f -exec cat $HOME/x \\;");
+    expect(paths).toEqual(["$HOME/x"]);
+    expect(finds).toEqual([]);
+  });
+
+  it("an environment its -exec prints is a dump", () => {
+    expect(refs("find . -exec env \\;").dumpsEnvironment).toBe(true);
+    expect(refs("find . -exec printenv KEY \\;").envVars).toEqual(["KEY"]);
+  });
+});
+
+describe("words $IFS separates", () => {
+  it.each([
+    "cat${IFS}secrets.txt",
+    "cat$IFS$9secrets.txt",
+    "cat${IFS}$1secrets.txt",
+    "cat$IFS$@secrets.txt",
+    "cat$IFS$*secrets.txt",
+    "cat$IFS'secrets.txt'",
+    "cat${IFS%?}secrets.txt",
+    "cat${IFS}secrets.txt # note",
+    "true; cat${IFS}secrets.txt",
+  ])("%j reads the file", (command) => {
+    expect(paths(command)).toContain("secrets.txt");
+  });
+
+  it("a variable whose name starts with IFS is not one", () => {
+    expect(paths("cat ${IFS_DIR}/f")).toEqual(["${IFS_DIR}/f"]);
+  });
+
+  it.each(["cat $IFSsecrets.txt", "while IFS= read -r l; do echo x; done"])(
+    "%j does not",
+    (command) => {
+      expect(paths(command)).not.toContain("secrets.txt");
+    },
+  );
 });
 
 describe("commands that only measure a file", () => {
@@ -806,6 +1104,88 @@ describe("the tables", () => {
       "run",
       "summary",
       "test",
+    ]);
+  });
+
+  it("package runners are exactly these", () => {
+    expect(PACKAGE_RUNNERS).toEqual({
+      npx: [],
+      pnpx: [],
+      bunx: [],
+      npm: ["exec", "x"],
+      pnpm: ["exec", "dlx"],
+      yarn: ["exec", "dlx"],
+      bun: ["run", "x", "exec"],
+    });
+    expect(PACKAGE_RUNNER_DIRECTORY_FLAGS).toEqual({
+      pnpm: ["-C", "--dir"],
+      pnpx: ["-C", "--dir"],
+      yarn: ["--cwd"],
+      bun: ["--cwd"],
+    });
+    expect([...PACKAGE_RUNNER_VALUE_FLAGS].sort()).toEqual([
+      "--cache",
+      "--cwd",
+      "--dir",
+      "--filter",
+      "--loglevel",
+      "--package",
+      "--prefix",
+      "--registry",
+      "--reporter",
+      "--userconfig",
+      "--workspace",
+      "-C",
+      "-F",
+      "-p",
+      "-w",
+    ]);
+  });
+
+  it("ast-grep names, subcommands and flags are exactly these", () => {
+    expect([...AST_GREP_COMMANDS].sort()).toEqual(["ast-grep", "sg"]);
+    expect([...AST_GREP_SEARCH_SUBCOMMANDS].sort()).toEqual(["run", "scan"]);
+    expect([...AST_GREP_OTHER_SUBCOMMANDS].sort()).toEqual([
+      "completions",
+      "help",
+      "lsp",
+      "new",
+      "outline",
+      "test",
+    ]);
+    expect([...AST_GREP_VALUE_FLAGS].sort()).toEqual([
+      "--after",
+      "--before",
+      "--color",
+      "--config",
+      "--context",
+      "--custom-languages",
+      "--filter",
+      "--format",
+      "--globs",
+      "--heading",
+      "--inline-rules",
+      "--inspect",
+      "--kind",
+      "--lang",
+      "--min-severity",
+      "--no-ignore",
+      "--pattern",
+      "--report-style",
+      "--rewrite",
+      "--rule",
+      "--selector",
+      "--strictness",
+      "--threads",
+      "-A",
+      "-B",
+      "-C",
+      "-c",
+      "-j",
+      "-k",
+      "-l",
+      "-p",
+      "-r",
     ]);
   });
 

@@ -615,13 +615,16 @@ PreToolUse hook
       │     every variable is scanned; os.environ["NAME"] scans NAME
       │  3. command string itself contains secret / PII (e.g. echo AKIA...) → blocked
       │  4. the command is located past any wrapper (sudo, env VAR=1, timeout,
-      │     nice, xargs, rtk) and any leading VAR=value assignment
+      │     nice, xargs, rtk), any package runner (npx, npm exec, pnpm exec,
+      │     yarn exec, bun run) and any leading VAR=value assignment; $IFS
+      │     between two words is read as the space it stands for
       │  5. inline scripts (-c, -e, -pe) are parsed and scanned
       │  6. file paths from input redirections, command substitutions and chained
       │     commands are extracted and scanned
       │  7. printing commands (cat, head, tail, sed, awk, grep, rg, cut, sort,
-      │     base64, xxd, strings, diff, comm, dd, and git subcommands) targeting
-      │     a named file → file contents scanned
+      │     base64, xxd, strings, diff, comm, dd, ast-grep, and git subcommands)
+      │     targeting a named file, or the files a find hands them with -exec →
+      │     file contents scanned
       │  8. copying, moving, linking and archiving commands (cp, mv, ln,
       │     install, rsync, tar -c, zip) read their sources, not their
       │     destination → each source scanned, and an .env source blocked
@@ -675,7 +678,8 @@ The terminal also receives a direct message (via `/dev/tty`).
 - **A search that names no path is judged on names alone** — `rg pattern`, `grep -r pattern` and `Grep {pattern}` with no `path` all print from the working directory, so that directory is checked for an `.env` and its siblings. Its other files are not read. A directory the user named is one they asked about and its contents are scanned; a directory only implied by a search is every repository anyone works in, and reading those stopped a plain `rg TODO` in a third of the checkouts it was measured against.
 - **`~user/…` is not expanded** — `~` and `~/…` are resolved to the home directory, but the form naming another user needs the password database, and guessing would name the wrong file.
 - **A file in an encoding neither reading recovers** — every run of text between NUL bytes is scanned, and UTF-16 is decoded first: by its byte-order mark, or by NULs falling on one side of each pair through the first sixteen kilobytes. When those hold fewer than eight NULs, the file is undecided: if a NUL appears anywhere in the bytes read, both byte orders are scanned as well as the UTF-8 reading, each where it reads as text. Without a mark that verdict is a guess, so both readings are scanned and a wrong guess hides nothing. What is left out is an encoding that is neither: a file in Shift_JIS or GBK is read as the bytes it is, and a credential written in one of those character sets is not found. An ASCII credential inside such a file still is.
-- **A shell construct that names the file only at run time** — `for f in secrets; do cat "$f"; done` and `find . -name secrets -exec cat {} +` both name the file in the command line, but the hook classifies the command it can see, and in these the reading command is `cat` reached through a loop or through `find`'s own argument list.
+- **A shell construct that names the file only at run time** — `for f in secrets; do cat "$f"; done` names the file in the command line, but the hook classifies the command it can see, and here the reading command is `cat` reached through a loop.
+- **A `find` is walked up to a limit** — `find . -name '*.pem' -exec cat {} +` is answered by walking the tree for the files it would hand over, level by level, and stops at 50,000 entries or at the five seconds below. At most 256 matches are scanned, besides those named `.env`. A search that selects nothing by name or path (`find . -type f -exec cat {} +`) is read as the hook reads a directory named to `grep -r`: the files directly in it and no further, whatever `-maxdepth` allows. A test the hook cannot answer, such as `-size`, `-newer` or `-regex`, is taken to pass. A binary it matches is skipped, as in a directory that is swept.
 - **At most 64 MiB is read across one tool call** — the per-file cut bounds one file; this bounds the call. A glob naming three hundred large files took half a minute, which is long enough for the PreToolUse timeout to kill the hook, and a killed hook does not block. Files past the budget are not scanned, so naming enough large files before the one that matters is a way past the scan.
 - **A relative path is resolved against the directory Claude Code reports** — and against a literal `cd` at the start of the same command. A `cd` later in the line, one inside a subshell, and one whose argument is a variable, a glob or `-` are all left alone, because where they land cannot be worked out here. A directory changed some other way is the same case.
 - **`**` reaches one level, not every level** — a pattern crossing directories is expanded as a single `*`, because expanding it properly walked a whole tree until the hook was killed. `cat **/secrets` sees `*/secrets`.
