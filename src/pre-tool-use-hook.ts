@@ -14,6 +14,7 @@ import {
 } from "./lib/encoding.ts";
 import { blockOnUnhandledError } from "./lib/fail-closed.ts";
 import {
+  type ExecReads,
   evaluateFind,
   type FindEntry,
   type FindSearch,
@@ -768,9 +769,9 @@ function* filesFound(search: FindSearch): Generator<FoundFile> {
     name: string,
     written: string | null,
     depth: number,
-    names: string[],
+    reads: ExecReads,
   ): Generator<FoundFile> {
-    if (names.length === 0) return;
+    if (reads.beside.length === 0) return;
     const shown = shownPath(file);
     const fromVariable =
       shown !== file || expandShellVars(search.directory) !== search.directory;
@@ -787,12 +788,13 @@ function* filesFound(search: FindSearch): Generator<FoundFile> {
     if (followsLinks) {
       runsIn.push({ directory: start, shownAs: search.directory });
     }
-    for (const relative of names) {
+    for (const relative of reads.beside) {
       for (const { directory, shownAs } of runsIn) {
         const besideIt = path.resolve(
           directory,
           relative.replaceAll("{}", name),
         );
+        if (reads.found && besideIt === file) continue;
         if (handedOver.has(besideIt)) continue;
         handedOver.add(besideIt);
         if (fromVariable && besideIt !== file) {
@@ -823,10 +825,11 @@ function* filesFound(search: FindSearch): Generator<FoundFile> {
         const readsDirectory =
           reads.directories ||
           (isDir && !evaluateFind(search, { ...entry, type: "f" }).found);
-        handedOver.add(file);
+        // One that is not read here may yet be named to a command that reads it.
+        if (!isDir || readsDirectory) handedOver.add(file);
         yield { file, readsDirectory };
       }
-      yield* filesBeside(file, name, written, depth, reads.beside);
+      yield* filesBeside(file, name, written, depth, reads);
       if (reads.prunes) return;
     }
     if (!isDir || depth >= search.maxDepth) return;

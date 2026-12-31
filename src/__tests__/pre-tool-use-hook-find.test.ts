@@ -58,6 +58,15 @@ describe("a file read beside what is found", () => {
     expect(blocks("find . -name f -execdir cat {} \\;", cwd)).toBe(false);
   });
 
+  it("a directory one command cannot read is still read by another", () => {
+    const cwd = tree({ "conf/f": null, "a/x": "x" });
+    const opened = "find . -name conf -execdir cat {} \\;";
+    expect(blocks(opened, cwd)).toBe(false);
+    expect(
+      blocks(`${opened} -o -name x -execdir grep -r key ../conf \\;`, cwd),
+    ).toBe(true);
+  });
+
   // The macOS find does not change directory under -L; GNU find does.
   it("under -L it may be where find started", () => {
     const cwd = tree({ "a/f": "x", "a/g": "x", f: null, g: null });
