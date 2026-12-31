@@ -7,10 +7,18 @@ import {
 } from "../find-command.ts";
 import { tokenizeSegments } from "../shell.ts";
 
-// Every `-exec cat` reads what was found; any other command does not.
+// Every `-exec cat` reads what was found, and an `-execdir cat f` reads the `f`
+// beside it; any other command reads nothing.
 function parse(command: string): FindSearch | null {
   const words = tokenizeSegments(command)[0]?.tokens.slice(1) ?? [];
-  return parseFind(words, ([name]) => name?.value === "cat");
+  return parseFind(words, ([name, ...operands], inEntryDirectory) => {
+    const files = name?.value === "cat" ? operands.map((t) => t.value) : [];
+    return {
+      found: files.includes("{}"),
+      directories: false,
+      beside: inEntryDirectory ? files.filter((f) => f !== "{}") : [],
+    };
+  });
 }
 
 function ask(
@@ -21,7 +29,8 @@ function ask(
   const search = parse(command);
   if (search === null) throw new Error(`no reading -exec in: ${command}`);
   const name = path.slice(path.lastIndexOf("/") + 1);
-  return evaluateFind(search, { name, path, type });
+  const { found, prunes } = evaluateFind(search, { name, path, type });
+  return { reads: found, prunes };
 }
 
 const reads = (...args: Parameters<typeof ask>): boolean => ask(...args).reads;
@@ -48,9 +57,13 @@ describe("the search a find command describes", () => {
   });
 
   it.each([
-    ["find -L . -exec cat {} +", true],
-    ["find . -follow -exec cat {} +", true],
-    ["find -P . -exec cat {} +", false],
+    ["find -L . -exec cat {} +", "always"],
+    ["find . -follow -exec cat {} +", "always"],
+    ["find -H . -exec cat {} +", "roots"],
+    ["find . -exec cat {} +", "never"],
+    ["find -P . -exec cat {} +", "never"],
+    ["find -L -P . -exec cat {} +", "never"],
+    ["find -P -L . -exec cat {} +", "always"],
   ])("%s follows links: %s", (command, follows) => {
     expect(parse(command)?.followsLinks).toBe(follows);
   });
@@ -74,8 +87,30 @@ describe("the search a find command describes", () => {
     ["find . ! -name f -exec cat {} +", 1],
     ["find . -maxdepth 3 -type f -exec cat {} +", 1],
     ["find . -maxdepth 0 -exec cat {} +", 0],
+    ["find . -mindepth 1 -type f -exec cat {} +", 1],
+    ["find . -mindepth 3 -type f -exec cat {} +", 3],
+    ["find . -mindepth 3 -maxdepth 2 -type f -exec cat {} +", 2],
   ])("%s looks %d levels down", (command, depth) => {
     expect(parse(command)?.maxDepth).toBe(depth);
+  });
+
+  it("-mindepth is the first level tested", () => {
+    expect(parse("find . -name f -exec cat {} +")?.minDepth).toBe(0);
+    expect(parse("find . -mindepth 2 -name f -exec cat {} +")?.minDepth).toBe(
+      2,
+    );
+  });
+
+  it("an -execdir is asked for what it names beside each entry", () => {
+    const beside = (command: string): string[] | undefined => {
+      const search = parse(command);
+      const entry: FindEntry = { name: "f", path: "./a/f", type: "f" };
+      return search === null ? undefined : evaluateFind(search, entry).beside;
+    };
+    expect(beside("find . -name f -execdir cat g \\;")).toEqual(["g"]);
+    expect(beside("find . -name f -okdir cat g \\;")).toEqual(["g"]);
+    expect(beside("find . -name x -execdir cat g \\;")).toEqual([]);
+    expect(beside("find . -name f -exec cat g \\;")).toBeUndefined();
   });
 });
 
@@ -112,6 +147,8 @@ describe("the files a find command reads", () => {
     ["-name a -o -name b", "./a", false],
     ["-name a , -name b", "./b", true],
     ["-name a , -name b", "./a", false],
+    ["-name a -empty , -name b", "./b", true],
+    ["-name a -mtime -7 , -name b", "./b", true],
     ["-size +1k -name a", "./a", true],
     ["-size +1k -name a", "./b", false],
     ["-mtime -7 -name a", "./a", true],
@@ -144,7 +181,7 @@ describe("the files a find command reads", () => {
     const search = parse("find ~/x ! -path '*/a' -exec cat {} +");
     if (search === null) throw new Error("not parsed");
     const entry: FindEntry = { name: "a", path: null, type: "f" };
-    expect(evaluateFind(search, entry).reads).toBe(true);
+    expect(evaluateFind(search, entry).found).toBe(true);
   });
 });
 
@@ -160,6 +197,15 @@ describe("the directories a find command does not enter", () => {
   it("not one whose -prune may not be reached", () => {
     const unsure = "find . -size +1 -name skip -prune -o -exec cat {} +";
     expect(ask(unsure, "./skip", "d").prunes).toBe(false);
+  });
+
+  it.each([
+    "find . -depth -name skip -prune -o -exec cat {} +",
+    "find . -name skip -prune -o -exec cat {} + -depth",
+    "find -d . -name skip -prune -o -exec cat {} +",
+    "find . -name skip -prune -o -exec cat {} \\; -delete",
+  ])("%s has been in it by then", (depthFirst) => {
+    expect(ask(depthFirst, "./skip", "d").prunes).toBe(false);
   });
 
   it("a pruned entry is still read by what follows", () => {

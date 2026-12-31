@@ -5,9 +5,9 @@
 ### Fixes
 
 - Four ways of printing a file were not seen by the PreToolUse hook, though `cat secrets` is blocked for the same file:
-  - `find . -name secrets -exec cat {} +` (and `-execdir`, `-ok`, `-okdir`). The hook evaluates the search and scans the files it would hand over, so `! -name .env` and `-name node_modules -prune -o …` leave out what find leaves out. A search that selects nothing by name or path is read one level down, as the hook reads a directory named to `grep -r`
-  - A command run by a package runner: `pnpm exec cat secrets`, `bun run cat secrets`, `npx -c "cat secrets"`, `npm exec -c "cat secrets"`
-  - `ast-grep` (`sg`), which prints the lines it matches. With no path it searches the working directory, which is checked for an `.env` as for `rg`
+  - `find . -name secrets -exec cat {} +` (and `-execdir`, `-ok`, `-okdir`). The hook evaluates the search and scans the files it would hand over, so `! -name .env` and `-name node_modules -prune -o …` leave out what find leaves out. What an `-execdir` names is looked for beside each file found. A search that selects nothing by name or path is read one level down, as the hook reads a directory named to `grep -r`
+  - A command run by a package runner: `pnpm exec cat secrets`, `bun run cat secrets`, `npx -c "cat secrets"`, `npm exec -c "cat secrets"`. The directory `pnpm -C`, `yarn --cwd` or `bun --cwd` gives is where the file is looked for
+  - `ast-grep` (`sg`), which prints the lines it matches. With no path it searches the working directory, which is checked for an `.env` as for `rg`, now also in a command an MCP tool runs
   - `cat${IFS}secrets`, where `$IFS` stands for the space
 
 ## v0.17.2 (2026-12-30)

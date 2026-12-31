@@ -26,6 +26,7 @@ import {
   type ListedFiles,
   MAX_NESTING_DEPTH,
   mergeRefs,
+  PACKAGE_RUNNER_DIRECTORY_FLAGS,
   PACKAGE_RUNNER_VALUE_FLAGS,
   PACKAGE_RUNNERS,
   POSIX_SHELLS,
@@ -33,6 +34,7 @@ import {
   RECURSIVE_BY_DEFAULT,
   RTK_READ_SUBCOMMANDS,
   RTK_RUN_SUBCOMMANDS,
+  readsDirectories,
   TAR_COMMANDS,
   TARGET_DIRECTORY_COMMANDS,
   WRAPPER_COMMANDS,
@@ -55,6 +57,8 @@ import {
 interface FoundCommand {
   start: number;
   name: string;
+  // Where a package runner runs it, when that is not the working directory.
+  directory?: string;
 }
 
 // The command whose operands matter: the index of the token naming it, and the
@@ -144,13 +148,33 @@ function findPackageRunnerCommand(
   if (name === "bun" && flags.some((t) => isInlineCodeFlag(name, t.value))) {
     return null;
   }
+  const directory = lastFlagValue(
+    wordsOf(tokens.slice(index + 1, inner === -1 ? undefined : inner)),
+    PACKAGE_RUNNER_DIRECTORY_FLAGS[name] ?? [],
+  );
   if (
     flags.some((t) => /^(?:-c|--call)(?:=|$)/.test(t.value)) ||
     isCommandLine(tokens[inner])
   ) {
-    return { start, name: "eval" };
+    return { start, name: "eval", directory };
   }
-  return inner === -1 ? null : findCommand(tokens, inner);
+  if (inner === -1) return null;
+  const command = findCommand(tokens, inner);
+  return {
+    ...command,
+    directory: joinDirectory(directory, command.directory ?? ""),
+  };
+}
+
+// The value of the last of `flags` in `words`, separate or after a `=`, or "".
+function lastFlagValue(words: ShellToken[], flags: string[]): string {
+  let last = "";
+  for (const [i, { value }] of words.entries()) {
+    if (flags.includes(value)) last = words[i + 1]?.value ?? "";
+    else if (flags.includes(value.replace(/=.*$/s, "")))
+      last = value.slice(value.indexOf("=") + 1);
+  }
+  return last;
 }
 
 // Whether a single word holds a command line rather than a command's name.
@@ -197,6 +221,19 @@ function wordsOf(tokens: readonly ShellToken[]): ShellToken[] {
     i++; // its target, or a heredoc delimiter
   }
   return words;
+}
+
+// The files opened by the `<` redirections in a token list.
+function inputFiles(tokens: readonly ShellToken[]): string[] {
+  const files: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i]?.redirect !== true) continue;
+    const target = tokens[i + 1];
+    if (target === undefined || target.redirect) continue;
+    if (tokens[i]?.value === "<") files.push(target.value);
+    i++;
+  }
+  return files;
 }
 
 // Index of the first token at or after `from` that is not a flag, redirection,
@@ -405,7 +442,8 @@ function withCommentsBlanked(command: string): string | null {
 // `$IFS` between two words separates them as a space does: `cat${IFS}f`. In
 // `cat$IFS$9f` the `$9` is an empty parameter that ends the name. A quoted one
 // separates nothing, and reading it as a space as well only adds scanning.
-const IFS_REFERENCE = /\$(?:\{IFS[^}]*\}|IFS(?![A-Za-z0-9_]))(?:\$[\d@*])?/g;
+const IFS_REFERENCE =
+  /\$(?:\{IFS(?![A-Za-z0-9_])[^}]*\}|IFS(?![A-Za-z0-9_]))(?:\$[\d@*])?/g;
 
 // Everything a Bash command reveals that the hook can inspect before it runs:
 // the files whose contents it may print, and the environment it may expose.
@@ -430,6 +468,7 @@ export function extractCommandRefs(command: string, depth = 0): CommandRefs {
 
   return {
     paths: [...new Set(refs.paths)],
+    directories: [...new Set(refs.directories)],
     envVars: [...new Set(refs.envVars)],
     dumpsEnvironment: refs.dumpsEnvironment,
     searchesWorkingDirectory: refs.searchesWorkingDirectory,
@@ -635,9 +674,45 @@ function readProgram(
   addProgramEnvironment(refs, interpreter, program);
 }
 
+// What one segment of a command line reads, wherever a package runner runs it.
+// The shell opens the segment's redirections before the runner changes directory,
+// so those stay relative to the working directory.
+function collectSegmentRefs(tokens: ShellToken[], depth: number): CommandRefs {
+  const { start, name, directory = "" } = findCommand(tokens);
+  const refs = readSegment(directory === "" ? tokens : wordsOf(tokens), depth);
+  if (readsDirectories(name, tokens.slice(start + 1))) {
+    refs.directories.push(...refs.paths);
+  }
+  if (directory === "") return refs;
+
+  // A path that starts with a variable may be absolute once it is expanded.
+  const moved = (p: string): string[] =>
+    p.startsWith("$")
+      ? [p, joinDirectory(directory, p)]
+      : [joinDirectory(directory, p)];
+  return {
+    ...refs,
+    paths: [
+      ...refs.paths.flatMap(moved),
+      ...(refs.searchesWorkingDirectory ? [directory] : []),
+      ...(classifyCommand(name).printsNoFileContents ? [] : inputFiles(tokens)),
+    ],
+    directories: refs.directories.flatMap(moved),
+    searchesWorkingDirectory: false,
+    lists: refs.lists.map(({ file, dirs }) => ({
+      file: joinDirectory(directory, file),
+      dirs: dirs.map((dir) => joinDirectory(directory, dir)),
+    })),
+    finds: refs.finds.map((search) => ({
+      ...search,
+      directory: joinDirectory(directory, search.directory),
+    })),
+  };
+}
+
 // File paths one segment of a command line may print, plus anything found inside
 // inline program text it carries.
-function collectSegmentRefs(tokens: ShellToken[], depth: number): CommandRefs {
+function readSegment(tokens: ShellToken[], depth: number): CommandRefs {
   const refs: CommandRefs = emptyRefs();
 
   const { start, name: cmd } = findCommand(tokens);
@@ -654,14 +729,8 @@ function collectSegmentRefs(tokens: ShellToken[], depth: number): CommandRefs {
   // contents. There the whole token list is in front of the "command", which is
   // the redirection operator itself.
   const beforeCommand = cmdToken.redirect ? tokens.length : start;
-  for (let i = 0; i < beforeCommand; i++) {
-    if (tokens[i]?.redirect !== true) continue;
-    if (tokens[i]?.value !== "<") continue;
-    const target = tokens[i + 1];
-    if (target === undefined || target.redirect) continue;
-    if (!classifyCommand(cmd).printsNoFileContents) {
-      refs.paths.push(target.value);
-    }
+  if (!classifyCommand(cmd).printsNoFileContents) {
+    refs.paths.push(...inputFiles(tokens.slice(0, beforeCommand)));
   }
 
   // In-place editing sends the result back to the file, so the files are not
@@ -692,13 +761,16 @@ function collectSegmentRefs(tokens: ShellToken[], depth: number): CommandRefs {
 
   if (classifyCommand(cmd).isFind) {
     collectFindRefs(refs, operands, depth);
+    // A command in an `-exec` inherits find's stdin.
+    refs.paths.push(...inputFiles(operands));
     return refs;
   }
 
   if (classifyCommand(cmd).isAstGrep) {
     const searched = astGrepPaths(operands);
-    refs.paths.push(...(searched ?? []));
-    refs.searchesWorkingDirectory = searched?.length === 0;
+    refs.paths.push(...(searched ?? []), ...inputFiles(operands));
+    refs.searchesWorkingDirectory =
+      searched?.length === 0 && !operands.some((t) => t.value === "--stdin");
     return refs;
   }
 
@@ -912,23 +984,44 @@ function collectSegmentRefs(tokens: ShellToken[], depth: number): CommandRefs {
 
 // What a `find` reads through its `-exec`: whatever the command there would read
 // on its own, and the files found when it reads those. They reach it as `{}`, or
-// as a parameter of an inline script (`sh -c 'cat "$1"' _ {}`).
+// as a parameter of an inline script (`sh -c 'cat "$1"' _ {}`). An `-execdir`
+// runs in the directory of each entry found, so what it names is relative to that.
 function collectFindRefs(
   refs: CommandRefs,
   operands: ShellToken[],
   depth: number,
 ): void {
-  const search = parseFind(wordsOf(operands), (command) => {
+  const namesFound = (p: string): boolean =>
+    p.includes("{}") || p.includes("$");
+  // `sh -c 'cat "$1"/*' _ {}`
+  const namesInsideFound = (p: string): boolean =>
+    /(?:\{\}|\$\{?[\d@*]\}?)\//.test(p);
+  const search = parseFind(wordsOf(operands), (command, inEntryDirectory) => {
     const environment = inspectEnvironmentCommand(command);
     if (environment.dumps) refs.dumpsEnvironment = true;
     refs.envVars.push(...environment.named);
 
     const inner = collectSegmentRefs(command, depth);
-    const named = inner.paths.filter((p) => !p.includes("{}"));
-    const readsFound =
-      named.length < inner.paths.length || named.some((p) => p.includes("$"));
+    const beside: string[] = [];
+    const named: string[] = [];
+    for (const p of inner.paths) {
+      const relative = inEntryDirectory && !/^(?:\/|~|\$|file:)/.test(p);
+      // `{}.bak` is beside the entry wherever the command runs.
+      if (relative || /^\{\}./.test(p)) beside.push(p);
+      else if (!p.includes("{}")) named.push(p);
+    }
+    if (inEntryDirectory && inner.searchesWorkingDirectory) {
+      beside.push(".");
+      inner.searchesWorkingDirectory = false;
+    }
     mergeRefs(refs, { ...inner, paths: named });
-    return readsFound;
+    return {
+      found: inner.paths.some(namesFound),
+      directories:
+        inner.directories.some(namesFound) ||
+        inner.paths.some(namesInsideFound),
+      beside,
+    };
   });
   if (search !== null) refs.finds.push(search);
 }
@@ -937,6 +1030,10 @@ function collectFindRefs(
 // another subcommand, or `-U`, which writes the matches back.
 function astGrepPaths(operands: ShellToken[]): string[] | null {
   const words = wordsOf(operands);
+  // The config is the one option that may come before the subcommand.
+  while (/^(?:-c|--config(?:=|$))/.test(words[0]?.value ?? "")) {
+    words.splice(0, /^(?:-c|--config)$/.test(words[0]?.value ?? "") ? 2 : 1);
+  }
   const subcommand = words[0]?.value ?? "";
   if (AST_GREP_OTHER_SUBCOMMANDS.has(subcommand)) return null;
 
@@ -1097,6 +1194,7 @@ export function readOperands(
 // A name taken relative to `dir`, which is the current directory when it is "".
 function joinDirectory(dir: string, value: string): string {
   if (dir === "" || path.isAbsolute(value)) return value;
+  if (/^(?:~(?:\/|$)|file:)/.test(value)) return value;
   return path.join(dir, value);
 }
 

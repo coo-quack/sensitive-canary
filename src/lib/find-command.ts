@@ -18,15 +18,33 @@ type FindExpression =
   | { kind: "not"; operand: FindExpression }
   | { kind: "name" | "path"; pattern: string; ignoreCase: boolean }
   | { kind: "type"; types: string[] }
-  | { kind: "always" | "unknown" | "prune" | "read" };
+  | { kind: "read"; exec: ExecReads }
+  | { kind: "always" | "unknown" | "prune" };
+
+// What the command in an `-exec` reads.
+export interface ExecReads {
+  found: boolean;
+  // Whether it also reads the files in a directory it is handed (`grep -r`).
+  directories: boolean;
+  // Files an `-execdir` reads, relative to the directory of each entry found,
+  // whose name stands where a `{}` is.
+  beside: string[];
+}
 
 export interface FindSearch {
   roots: string[];
+  // Where find runs, when a package runner sets it (`pnpm -C dir exec find …`).
+  // "" is the working directory.
+  directory: string;
   expression: FindExpression;
+  minDepth: number;
   // How many levels below a root to look. A search that selects no file by name
   // is read as a directory named to `grep -r` is: one level and no further.
   maxDepth: number;
-  followsLinks: boolean;
+  followsLinks: "never" | "roots" | "always";
+  // Whether a directory's contents come before the directory, where `-prune`
+  // no longer keeps find out of it.
+  depthFirst: boolean;
 }
 
 export interface FindEntry {
@@ -38,6 +56,7 @@ export interface FindEntry {
 }
 
 const EXEC_ACTIONS = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+const DEPTH_FIRST = new Set(["-depth", "-d", "-delete"]);
 const ALWAYS_TRUE = new Set([
   "-true",
   "-print",
@@ -64,22 +83,27 @@ const NAME_TESTS: Record<
 const startsExpression = (word: string): boolean =>
   /^-./.test(word) || word === "(" || word === "!";
 
-// The search `words` (everything after `find`) describes, or null when no
-// `-exec` in it reads what was found. `readsFound` is asked once per `-exec`,
-// with the command in it.
+// The search `words` (everything after `find`) describes, or null when what its
+// `-exec` commands read does not depend on what is found. `execReads` is asked
+// once per `-exec`, with the command in it and whether that command runs in the
+// directory of the entry found.
 export function parseFind(
   words: ShellToken[],
-  readsFound: (command: ShellToken[]) => boolean,
+  execReads: (command: ShellToken[], inEntryDirectory: boolean) => ExecReads,
 ): FindSearch | null {
   let at = 0;
   const peek = (): string | undefined => words[at]?.value;
 
-  let followsLinks = false;
+  let followsLinks: FindSearch["followsLinks"] = "never";
+  let depthFirst = false;
   for (;;) {
     const word = peek() ?? "";
-    if (word === "-L") followsLinks = true;
+    if (word === "-L") followsLinks = "always";
+    else if (word === "-H") followsLinks = "roots";
+    else if (word === "-P") followsLinks = "never";
+    else if (word === "-d") depthFirst = true;
     else if (word === "-D") at++;
-    else if (!/^-(?:[HPEXdsx]|O\d*)$/.test(word)) break;
+    else if (!/^-(?:[EXsx]|O\d*)$/.test(word)) break;
     at++;
   }
 
@@ -91,6 +115,7 @@ export function parseFind(
   }
 
   let reads = false;
+  let minDepth = 0;
   let maxDepth = Number.POSITIVE_INFINITY;
   let selects = false;
 
@@ -117,13 +142,15 @@ export function parseFind(
       }
       const command = words.slice(from, at);
       at++; // the terminator
-      if (!readsFound(command)) return { kind: "unknown" };
+      const exec = execReads(command, word === "-execdir" || word === "-okdir");
+      if (!exec.found && exec.beside.length === 0) return { kind: "unknown" };
       reads = true;
-      return { kind: "read" };
+      return { kind: "read", exec };
     }
 
     if (word === "-prune") return { kind: "prune" };
-    if (word === "-follow") followsLinks = true;
+    if (word === "-follow") followsLinks = "always";
+    if (DEPTH_FIRST.has(word)) depthFirst = true;
     if (ALWAYS_TRUE.has(word)) return { kind: "always" };
 
     const value = peek();
@@ -144,9 +171,19 @@ export function parseFind(
       maxDepth = Number(value);
       return { kind: "always" };
     }
+    if (word === "-mindepth" && value !== undefined && /^\d+$/.test(value)) {
+      at++;
+      minDepth = Number(value);
+      return { kind: "always" };
+    }
 
     // Any other test, with the argument it takes when there is one.
-    if (value !== undefined && !startsExpression(value) && value !== ")") at++;
+    if (
+      value !== undefined &&
+      !startsExpression(value) &&
+      !/^[),]$/.test(value)
+    )
+      at++;
     return { kind: "unknown" };
   };
 
@@ -183,9 +220,12 @@ export function parseFind(
   if (!reads) return null;
   return {
     roots: roots.length === 0 ? ["."] : roots,
+    directory: "",
     expression,
-    maxDepth: selects ? maxDepth : Math.min(1, maxDepth),
+    minDepth,
+    maxDepth: selects ? maxDepth : Math.min(Math.max(1, minDepth), maxDepth),
     followsLinks,
+    depthFirst,
   };
 }
 
@@ -195,13 +235,13 @@ interface Outcome {
   canFail: boolean;
 }
 
-// Whether find may hand `entry` to a reading `-exec`, and whether it is sure not
+// What the `-exec` commands `entry` may reach read, and whether find is sure not
 // to go into it.
 export function evaluateFind(
   search: FindSearch,
   entry: FindEntry,
-): { reads: boolean; prunes: boolean } {
-  let reads = false;
+): ExecReads & { prunes: boolean } {
+  const reads: ExecReads = { found: false, directories: false, beside: [] };
   let prunes = false;
 
   const known = (passes: boolean): Outcome => ({
@@ -246,10 +286,12 @@ export function evaluateFind(
         if (entry.type === "other") return { canPass: true, canFail: true };
         return known(node.types.includes(entry.type));
       case "prune":
-        if (certain) prunes = true;
+        if (certain && !search.depthFirst) prunes = true;
         return known(true);
       case "read":
-        reads = true;
+        reads.found ||= node.exec.found;
+        reads.directories ||= node.exec.directories;
+        reads.beside.push(...node.exec.beside);
         return { canPass: true, canFail: true };
       case "always":
         return known(true);
@@ -259,7 +301,7 @@ export function evaluateFind(
   };
 
   evaluate(search.expression, true);
-  return { reads, prunes };
+  return { ...reads, prunes };
 }
 
 // ── Patterns ────────────────────────────────────────────────────────────────

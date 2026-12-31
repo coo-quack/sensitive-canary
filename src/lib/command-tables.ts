@@ -272,6 +272,15 @@ export const PACKAGE_RUNNER_VALUE_FLAGS = new Set([
   "--userconfig",
 ]);
 
+// Package runner flags whose value is the directory the command runs in. npm's
+// `--prefix` is not one: `npm --prefix dir exec` runs where it is started.
+export const PACKAGE_RUNNER_DIRECTORY_FLAGS: Record<string, string[]> = {
+  pnpm: ["-C", "--dir"],
+  pnpx: ["-C", "--dir"],
+  yarn: ["--cwd"],
+  bun: ["--cwd"],
+};
+
 // ast-grep prints the lines a pattern matches. `sg` is its short name.
 export const AST_GREP_COMMANDS = new Set(["ast-grep", "sg"]);
 
@@ -509,6 +518,10 @@ export const MAX_NESTING_DEPTH = 4;
 export interface CommandRefs {
   // File paths whose contents the command may write to stdout.
   paths: string[];
+  // Those of `paths` a command also reads the files in when it is handed a
+  // directory: `grep -r x f`, not `cat f`. Only what a `find` hands over is held
+  // to this; a directory named outright is read whatever the command is.
+  directories: string[];
   // Environment variables the command names explicitly.
   envVars: string[];
   // Whether the command dumps the whole environment (bare `env` / `printenv`,
@@ -531,6 +544,7 @@ export interface CommandRefs {
 export function emptyRefs(): CommandRefs {
   return {
     paths: [],
+    directories: [],
     envVars: [],
     dumpsEnvironment: false,
     searchesWorkingDirectory: false,
@@ -577,12 +591,34 @@ export function asksForRecursion(operands: ShellToken[]): boolean {
   return false;
 }
 
+// Commands that read the files in a directory only when a flag asks them to.
+const RECURSIVE_WHEN_ASKED = new Set([
+  ...GREP_FAMILY,
+  "cp",
+  "diff",
+  "rsync",
+  "zip",
+]);
+
+// Whether a command handed a directory reads the files in it.
+export function readsDirectories(cmd: string, operands: ShellToken[]): boolean {
+  const { isAstGrep, isGit } = classifyCommand(cmd);
+  if (isAstGrep || isGit) return true;
+  if (RECURSIVE_BY_DEFAULT.has(cmd) || TAR_COMMANDS.has(cmd)) return true;
+  if (!RECURSIVE_WHEN_ASKED.has(cmd)) return false;
+  const archives =
+    (cmd === "cp" || cmd === "rsync") &&
+    operands.some((t) => /^(?:-[A-Za-z]*a[A-Za-z]*|--archive)$/.test(t.value));
+  return archives || asksForRecursion(operands);
+}
+
 // Fold one set of refs into another. A command line yields refs from several
 // places — its substitutions, each of its segments, the inline code it carries,
 // an `env -S` string — and combining them is the same three lines each time,
 // which is how it came to be written out three times with a closure alongside.
 export function mergeRefs(into: CommandRefs, refs: CommandRefs): void {
   into.paths.push(...refs.paths);
+  into.directories.push(...refs.directories);
   into.envVars.push(...refs.envVars);
   into.dumpsEnvironment = into.dumpsEnvironment || refs.dumpsEnvironment;
   into.searchesWorkingDirectory =
