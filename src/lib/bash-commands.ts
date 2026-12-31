@@ -40,7 +40,7 @@ import {
   WRAPPER_COMMANDS,
   WRITE_TARGET_FLAGS,
 } from "./command-tables.ts";
-import { parseFind } from "./find-command.ts";
+import { type ExecReads, parseFind } from "./find-command.ts";
 import { addProgramEnvironment } from "./program-environment.ts";
 import {
   blankComments,
@@ -472,6 +472,7 @@ export function extractCommandRefs(command: string, depth = 0): CommandRefs {
     envVars: [...new Set(refs.envVars)],
     dumpsEnvironment: refs.dumpsEnvironment,
     searchesWorkingDirectory: refs.searchesWorkingDirectory,
+    searchedDirectories: [...new Set(refs.searchedDirectories)],
     lists: refs.lists,
     // The readings mostly describe the same searches, and each is a walk.
     finds: [...new Map(refs.finds.map((f) => [JSON.stringify(f), f])).values()],
@@ -694,11 +695,14 @@ function collectSegmentRefs(tokens: ShellToken[], depth: number): CommandRefs {
     ...refs,
     paths: [
       ...refs.paths.flatMap(moved),
-      ...(refs.searchesWorkingDirectory ? [directory] : []),
       ...(classifyCommand(name).printsNoFileContents ? [] : inputFiles(tokens)),
     ],
     directories: refs.directories.flatMap(moved),
     searchesWorkingDirectory: false,
+    searchedDirectories: [
+      ...refs.searchedDirectories.flatMap(moved),
+      ...(refs.searchesWorkingDirectory ? [directory] : []),
+    ],
     lists: refs.lists.map(({ file, dirs }) => ({
       file: joinDirectory(directory, file),
       dirs: dirs.map((dir) => joinDirectory(directory, dir)),
@@ -991,37 +995,45 @@ function collectFindRefs(
   operands: ShellToken[],
   depth: number,
 ): void {
-  const namesFound = (p: string): boolean =>
-    p.includes("{}") || p.includes("$");
-  // `sh -c 'cat "$1"/*' _ {}`
-  const namesInsideFound = (p: string): boolean =>
-    /(?:\{\}|\$\{?[\d@*]\}?)\//.test(p);
   const search = parseFind(wordsOf(operands), (command, inEntryDirectory) => {
     const environment = inspectEnvironmentCommand(command);
     if (environment.dumps) refs.dumpsEnvironment = true;
     refs.envVars.push(...environment.named);
 
+    // A variable stands for what is found only in a script handed it: anywhere
+    // else the shell has expanded it before find starts.
+    const inScript = INLINE_CODE_COMMANDS.has(findCommand(command).name);
+    const namesFound = (p: string): boolean =>
+      p === "{}" || /.\{\}/.test(p) || (inScript && p.includes("$"));
+    // `sh -c 'cat "$1"/*' _ {}`
+    const namesInsideFound = (p: string): boolean =>
+      /^\{\}\/.*[*?[{]/.test(p) || (inScript && /\$\{?[\d@*]\}?\//.test(p));
+
     const inner = collectSegmentRefs(command, depth);
-    const beside: string[] = [];
-    const named: string[] = [];
-    for (const p of inner.paths) {
-      const relative = inEntryDirectory && !/^(?:\/|~|\$|file:)/.test(p);
-      // `{}.bak` is beside the entry wherever the command runs.
-      if (relative || /^\{\}./.test(p)) beside.push(p);
-      else if (!p.includes("{}")) named.push(p);
-    }
-    if (inEntryDirectory && inner.searchesWorkingDirectory) {
-      beside.push(".");
-      inner.searchesWorkingDirectory = false;
-    }
-    mergeRefs(refs, { ...inner, paths: named });
-    return {
+    const reads: ExecReads = {
       found: inner.paths.some(namesFound),
       directories:
         inner.directories.some(namesFound) ||
         inner.paths.some(namesInsideFound),
-      beside,
+      beside: [],
     };
+    const named: string[] = [];
+    for (const file of inner.paths) {
+      const relative = inEntryDirectory && !/^(?:\/|~|\$|file:)/.test(file);
+      // `{}.bak` is beside the entry wherever the command runs.
+      if (relative || /^\{\}./.test(file)) {
+        const readsDirectory = inner.directories.includes(file);
+        reads.beside.push({ file, readsDirectory });
+      } else if (!file.includes("{}")) {
+        named.push(file);
+      }
+    }
+    if (inEntryDirectory && inner.searchesWorkingDirectory) {
+      reads.beside.push({ file: ".", readsDirectory: true });
+      inner.searchesWorkingDirectory = false;
+    }
+    mergeRefs(refs, { ...inner, paths: named });
+    return reads;
   });
   if (search !== null) refs.finds.push(search);
 }

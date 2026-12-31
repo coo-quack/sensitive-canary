@@ -219,11 +219,18 @@ describe("package runners", () => {
     ["pnpm -C d exec 'cat f'", ["d/f"]],
     ["pnpm -C d exec cat f < in.txt", ["d/f", "in.txt"]],
     ["pnpm -C d exec wc -l < in.txt", []],
-    ["pnpm -C d exec rg key", ["d"]],
     ["pnpm -C a exec pnpm -C b exec cat f", ["a/b/f"]],
     ["npm --prefix d exec cat f", ["f"]],
   ])("%j reads %j", (command, read) => {
     expect(paths(command)).toEqual(read);
+  });
+
+  it("a search with no path is of that directory", () => {
+    const { paths, searchesWorkingDirectory, searchedDirectories } =
+      extractCommandRefs("pnpm -C a exec pnpm -C b exec rg key");
+    expect(paths).toEqual([]);
+    expect(searchesWorkingDirectory).toBe(false);
+    expect(searchedDirectories).toEqual(["a/b"]);
   });
 
   it("a list and a search are taken from there too", () => {
@@ -389,13 +396,39 @@ describe("find", () => {
     ["sh -c 'grep -r key \"$1\"' _ {}", true],
     ["sh -c 'cat \"$1\"' _ {}", false],
     ["sh -c 'cat \"$1\"/*' _ {}", true],
-    ["cat {}/f", true],
-    ["cat {} $HOME/f", false],
+    ["sh -c 'cat {}/*'", true],
+    ["cat {}/f", false],
+    ["cat {} $1/f", false],
   ])("%j reads the files in a directory: %s", (command, reads) => {
     const [search] = refs(`find . -exec ${command} \\;`).finds;
     if (search === undefined) throw new Error("no search");
     const entry = { name: "d", path: "./d", type: "d" } as const;
     expect(evaluateFind(search, entry).directories).toBe(reads);
+  });
+
+  it.each([
+    ["cat {}", true, []],
+    ["cat ./{}", true, []],
+    ["cat {}.bak", false, ["{}.bak"]],
+    ["cat {}/f", false, ["{}/f"]],
+    ["sh -c 'cat \"$f\"' _ {}", true, []],
+    ["sudo sh -c 'cat \"$1\"' _ {}", true, []],
+  ])(
+    "%j reads what is found: %s, and beside it: %j",
+    (command, found, files) => {
+      const [search] = refs(`find . -exec ${command} \\;`).finds;
+      if (search === undefined) throw new Error("no search");
+      const entry = { name: "f", path: "./f", type: "f" } as const;
+      const reads = evaluateFind(search, entry);
+      expect(reads.found).toBe(found);
+      expect(reads.beside.map(({ file }) => file)).toEqual(files);
+    },
+  );
+
+  it("a variable outside a script is not what is found", () => {
+    const { paths, finds } = refs("find . -name f -exec cat $HOME/x \\;");
+    expect(paths).toEqual(["$HOME/x"]);
+    expect(finds).toEqual([]);
   });
 
   it("an environment its -exec prints is a dump", () => {

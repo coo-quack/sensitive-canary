@@ -114,6 +114,32 @@ describe("the levels and directories walked", () => {
     expect(blocks("find . -type d -exec grep -r key {} +", cwd)).toBe(true);
   });
 
+  it("a file is read through a link in it", () => {
+    const cwd = tree({ "conf/x": "x", key: null }, { "conf/link": "../key" });
+    expect(blocks("find . -name conf -exec grep -R key {} +", cwd)).toBe(true);
+  });
+
+  it("a directory beside it only by a command that reads directories", () => {
+    const cwd = tree({ "a/f": "x", "a/conf/g": null });
+    const search = "find . -name f -execdir";
+    expect(blocks(`${search} grep -r key conf \\;`, cwd)).toBe(true);
+    expect(blocks(`${search} cat conf \\;`, cwd)).toBe(false);
+  });
+
+  it("only what is named from it when that is all that is read", () => {
+    const cwd = tree({ "a/f": null, "a/f.bak": "x" });
+    expect(blocks("find . -name f -exec cat {}.bak \\;", cwd)).toBe(false);
+    expect(blocks("find . -name f -exec cat {} \\;", cwd)).toBe(true);
+  });
+
+  it("a starting point is called what it is written as", () => {
+    const cwd = tree({ "a/f": null });
+    const read = "-exec cat {}/f \\;";
+    expect(blocks(`find a/. -maxdepth 0 -name . ${read}`, cwd)).toBe(true);
+    expect(blocks(`find a/. -maxdepth 0 -name a ${read}`, cwd)).toBe(false);
+    expect(blocks(`find a/ -maxdepth 0 -name a ${read}`, cwd)).toBe(true);
+  });
+
   it("where a package runner starts it", () => {
     const cwd = tree({ "a/f": null, "b/f": "x" });
     const search = "exec find . -path './f' -exec cat {} +";
@@ -191,6 +217,9 @@ describe("how much of it is read", () => {
       const env = tree({ ...beside(256), "a/.env": "x" });
       expect(blocks(command, env), command).toBe(true);
     }
+    // Each file is met twice: in the directory, and on its own.
+    const twice = tree({ ...beside(200), "a/f": null });
+    expect(blocks("find . -name '*' -exec grep -r key {} +", twice)).toBe(true);
   });
 });
 
@@ -217,4 +246,10 @@ it("a search with no path is checked for an .env in a tool that runs a shell", (
   expect(run("ast-grep -p foo")).toBe(true);
   expect(run("rg foo")).toBe(true);
   expect(run("rg foo src")).toBe(false);
+});
+
+it("a search with no path in a package runner's directory is judged on names", () => {
+  const cwd = tree({ "clean/f": null, "env/.env": "x" });
+  expect(blocks("pnpm -C clean exec rg foo", cwd)).toBe(false);
+  expect(blocks("pnpm -C env exec rg foo", cwd)).toBe(true);
 });

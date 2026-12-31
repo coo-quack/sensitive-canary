@@ -16,7 +16,9 @@ function parse(command: string): FindSearch | null {
     return {
       found: files.includes("{}"),
       directories: false,
-      beside: inEntryDirectory ? files.filter((f) => f !== "{}") : [],
+      beside: files
+        .filter((f) => inEntryDirectory && f !== "{}")
+        .map((file) => ({ file, readsDirectory: false })),
     };
   });
 }
@@ -105,7 +107,8 @@ describe("the search a find command describes", () => {
     const beside = (command: string): string[] | undefined => {
       const search = parse(command);
       const entry: FindEntry = { name: "f", path: "./a/f", type: "f" };
-      return search === null ? undefined : evaluateFind(search, entry).beside;
+      if (search === null) return undefined;
+      return evaluateFind(search, entry).beside.map(({ file }) => file);
     };
     expect(beside("find . -name f -execdir cat g \\;")).toEqual(["g"]);
     expect(beside("find . -name f -okdir cat g \\;")).toEqual(["g"]);

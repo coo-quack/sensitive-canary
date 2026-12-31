@@ -26,9 +26,10 @@ export interface ExecReads {
   found: boolean;
   // Whether it also reads the files in a directory it is handed (`grep -r`).
   directories: boolean;
-  // Files an `-execdir` reads, relative to the directory of each entry found,
-  // whose name stands where a `{}` is.
-  beside: string[];
+  // Files it reads that are named from the entry found (`{}.bak`), or that an
+  // `-execdir` names: relative to the directory of the entry, whose name stands
+  // where a `{}` is.
+  beside: { file: string; readsDirectory: boolean }[];
 }
 
 export interface FindSearch {
@@ -143,7 +144,9 @@ export function parseFind(
       const command = words.slice(from, at);
       at++; // the terminator
       const exec = execReads(command, word === "-execdir" || word === "-okdir");
-      if (!exec.found && exec.beside.length === 0) return { kind: "unknown" };
+      if (!exec.found && !exec.directories && exec.beside.length === 0) {
+        return { kind: "unknown" };
+      }
       reads = true;
       return { kind: "read", exec };
     }

@@ -571,6 +571,21 @@ function scanIfRegularFile(
   }
 }
 
+// The directories searched by a command that names no path, judged on the names
+// in them alone.
+function checkSearchedDirectories(
+  refs: CommandRefs,
+  allowTags: Set<string>,
+): void {
+  const directories = [
+    ...(refs.searchesWorkingDirectory ? [baseDirectory] : []),
+    ...refs.searchedDirectories,
+  ];
+  for (const directory of directories) {
+    scanIfRegularFile(directory, allowTags, { namesOnly: true });
+  }
+}
+
 const UNREAD_ENV_REASON =
   "Its contents were not read — it is not a regular file, or the scan for this call had already stopped — so the name is what decides.";
 
@@ -665,6 +680,13 @@ const MAX_FIND_ENTRIES = 50_000;
 
 const readWindowClosed = (): boolean => scanBudgetElapsed() > READ_WINDOW_MS;
 
+// What one search may still look at: the entries of the directories walked and
+// read, and the files scanned.
+interface FindBudget {
+  entries: number;
+  files: number;
+}
+
 // Scans the files a `find` hands to a command that reads them, each as the walk
 // comes to it. They were not named one by one, so a binary among them is skipped
 // as one in a swept directory is, and so is anything past the cap on a pattern's
@@ -672,24 +694,31 @@ const readWindowClosed = (): boolean => scanBudgetElapsed() > READ_WINDOW_MS;
 // excepted from both.
 function scanFinds(finds: FindSearch[], allowTags: Set<string>): void {
   for (const search of finds) {
-    let remaining = MAX_GLOB_MATCHES;
+    const budget = { entries: MAX_FIND_ENTRIES, files: MAX_GLOB_MATCHES };
+    const seen = new Set<string>();
     const scanFound = (file: string): void => {
-      const reading = remaining > 0 && !readWindowClosed();
+      if (seen.has(file)) return;
+      seen.add(file);
+      const reading = budget.files > 0 && !readWindowClosed();
       if (!(reading ? isEnvNameOrTarget(file) : isEnvName(file))) {
         if (!reading || !isRegularFile(file)) return;
-        remaining--;
+        budget.files--;
         if (looksBinary(file)) return;
       }
       scanFile(file, allowTags);
     };
 
-    for (const { file, readsDirectory } of filesFound(search)) {
+    for (const { file, readsDirectory } of filesFound(search, budget)) {
+      if (seen.has(file)) continue;
       if (!isDirectory(file)) {
         scanFound(file);
       } else if (readsDirectory) {
-        for (const entry of directoryEntries(file)) {
+        seen.add(file);
+        for (const entry of directoryEntries(file, budget)) {
           if (readWindowClosed()) break;
-          if (entry.isFile()) scanFound(path.join(file, entry.name));
+          // `grep -R` and `cat dir/*` read through a link, and `grep -r` does
+          // not. It is scanned for all of them.
+          if (!entry.isDirectory()) scanFound(path.join(file, entry.name));
         }
       }
     }
@@ -698,7 +727,10 @@ function scanFinds(finds: FindSearch[], allowTags: Set<string>): void {
 
 // The entries of a directory, read as they are asked for, so that one holding a
 // great many does not have to be listed whole before a limit is checked.
-function* directoryEntries(directory: string): Generator<fs.Dirent> {
+function* directoryEntries(
+  directory: string,
+  budget: FindBudget,
+): Generator<fs.Dirent> {
   let handle: fs.Dir;
   try {
     handle = fs.opendirSync(directory, { bufferSize: 256 });
@@ -706,9 +738,10 @@ function* directoryEntries(directory: string): Generator<fs.Dirent> {
     return;
   }
   try {
-    for (;;) {
+    while (budget.entries > 0) {
       const entry = handle.readSync();
       if (entry === null) return;
+      budget.entries--;
       yield entry;
     }
   } catch {
@@ -749,10 +782,12 @@ interface FoundFile {
 }
 
 // The files a search hands over, level by level.
-function* filesFound(search: FindSearch): Generator<FoundFile> {
+function* filesFound(
+  search: FindSearch,
+  budget: FindBudget,
+): Generator<FoundFile> {
   const followsLinks = search.followsLinks === "always";
   const start = path.resolve(baseDirectory, expandPath(search.directory));
-  const handedOver = new Set<string>();
   // `path` is the directory on disk and `written` is how find prints it. `above`
   // is the directories it is under, itself included, when links are followed:
   // find does not enter one again through a link.
@@ -788,20 +823,18 @@ function* filesFound(search: FindSearch): Generator<FoundFile> {
     if (followsLinks) {
       runsIn.push({ directory: start, shownAs: search.directory });
     }
-    for (const relative of reads.beside) {
+    for (const { file: relative, readsDirectory } of reads.beside) {
       for (const { directory, shownAs } of runsIn) {
         const besideIt = path.resolve(
           directory,
           relative.replaceAll("{}", name),
         );
         if (reads.found && besideIt === file) continue;
-        if (handedOver.has(besideIt)) continue;
-        handedOver.add(besideIt);
         if (fromVariable && besideIt !== file) {
           const shownName = relative.replaceAll("{}", path.basename(shown));
           writtenAs.set(besideIt, path.join(shownAs, shownName));
         }
-        yield { file: besideIt, readsDirectory: true };
+        yield { file: besideIt, readsDirectory };
       }
     }
   }
@@ -815,18 +848,16 @@ function* filesFound(search: FindSearch): Generator<FoundFile> {
   ): Generator<FoundFile> {
     const isDir = type === "d";
     if (depth >= search.minDepth) {
-      // find calls the root `.` by that name, not by the directory's own.
-      const name = path.basename(written === "." ? "." : file);
+      // find calls the roots `.` and `a/.` by that name, not the directory's own.
+      const name = path.basename(written ?? file);
       const entry = { name, path: written, type };
       const reads = evaluateFind(search, entry);
-      if (reads.found) {
+      if (reads.found || (isDir && reads.directories)) {
         // One that matches as a directory only (`-type d`) is read as one
         // whatever the command is.
         const readsDirectory =
           reads.directories ||
           (isDir && !evaluateFind(search, { ...entry, type: "f" }).found);
-        // One that is not read here may yet be named to a command that reads it.
-        if (!isDir || readsDirectory) handedOver.add(file);
         yield { file, readsDirectory };
       }
       yield* filesBeside(file, name, written, depth, reads);
@@ -868,12 +899,9 @@ function* filesFound(search: FindSearch): Generator<FoundFile> {
 
   // The first directory is walked even when the window has closed, since a
   // `.env` in it is judged on its name.
-  let entriesSeen = 0;
   for (const directory of queue) {
     const shown = writtenAs.get(directory.path);
-    for (const entry of directoryEntries(directory.path)) {
-      entriesSeen++;
-      if (entriesSeen > MAX_FIND_ENTRIES) return;
+    for (const entry of directoryEntries(directory.path, budget)) {
       if (directory !== queue[0] && readWindowClosed()) return;
       const file = path.join(directory.path, entry.name);
       if (shown !== undefined)
@@ -1345,9 +1373,7 @@ async function main(raw: string): Promise<void> {
     // `rg PATTERN` and `grep -r PATTERN` name nothing and print from the working
     // directory. Judged on names alone, for the reason set out where the same
     // thing is done for the search tools.
-    if (refs.searchesWorkingDirectory) {
-      scanIfRegularFile(baseDirectory, allowTags, { namesOnly: true });
-    }
+    checkSearchedDirectories(refs, allowTags);
 
     await finishWithoutFindings(allowTags);
   }
@@ -1387,9 +1413,7 @@ async function main(raw: string): Promise<void> {
       );
       scanFinds(refs.finds, allowTags);
       // Code is not a command line, and a word in it can look like a search.
-      if (refs.searchesWorkingDirectory && field !== "code") {
-        scanIfRegularFile(baseDirectory, allowTags, { namesOnly: true });
-      }
+      if (field !== "code") checkSearchedDirectories(refs, allowTags);
 
       // Code reaches the environment in its own language:
       // `print(os.environ)` prints every value as `env` does.

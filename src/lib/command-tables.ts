@@ -532,6 +532,8 @@ export interface CommandRefs {
   // names nothing, so there is no operand to collect and the whole tree it
   // prints from went unscanned.
   searchesWorkingDirectory: boolean;
+  // The same for a search a package runner starts in another directory.
+  searchedDirectories: string[];
   // Files a copy or an archive is told to read by a list (`tar -T`,
   // `rsync --files-from`). The hook reads each list and takes the names in it as
   // sources, resolved against each of `dirs`.
@@ -548,6 +550,7 @@ export function emptyRefs(): CommandRefs {
     envVars: [],
     dumpsEnvironment: false,
     searchesWorkingDirectory: false,
+    searchedDirectories: [],
     lists: [],
     finds: [],
   };
@@ -623,6 +626,7 @@ export function mergeRefs(into: CommandRefs, refs: CommandRefs): void {
   into.dumpsEnvironment = into.dumpsEnvironment || refs.dumpsEnvironment;
   into.searchesWorkingDirectory =
     into.searchesWorkingDirectory || refs.searchesWorkingDirectory;
+  into.searchedDirectories.push(...refs.searchedDirectories);
   into.lists.push(...refs.lists);
   into.finds.push(...refs.finds);
 }
