@@ -130,7 +130,9 @@ function findPackageRunnerCommand(
 ): FoundCommand | null {
   const wordAfter = (from: number): number => {
     let at = leadCommandIndex(tokens, from);
-    while (PACKAGE_RUNNER_VALUE_FLAGS.has(tokens[at - 1]?.value ?? "")) {
+    const wordBefore = (): string =>
+      wordsOf(tokens.slice(index, Math.max(index, at))).at(-1)?.value ?? "";
+    while (PACKAGE_RUNNER_VALUE_FLAGS.has(wordBefore())) {
       at = leadCommandIndex(tokens, at + 1);
     }
     return at;

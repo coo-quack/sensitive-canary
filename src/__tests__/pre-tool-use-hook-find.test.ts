@@ -3,6 +3,7 @@
 // Each case puts one secret in the tree and asks whether a command that would, or
 // would not, print it is blocked.
 
+import { execFileSync } from "node:child_process";
 import { mkdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -56,6 +57,10 @@ describe("a file read beside what is found", () => {
     expect(blocks("find . -name f -execdir cat {}.bak \\;", cwd)).toBe(true);
     expect(blocks("find . -name f -exec cat {}.bak \\;", cwd)).toBe(true);
     expect(blocks("find . -name f -execdir cat {} \\;", cwd)).toBe(false);
+    const odd = tree({ "a/$&$$": "x", "a/$&$$.bak": null });
+    expect(blocks("find . -type f -name '*$' -exec cat {}.bak \\;", odd)).toBe(
+      true,
+    );
   });
 
   it("a directory one command cannot read is still read by another", () => {
@@ -177,6 +182,14 @@ describe("links", () => {
       true,
     );
   });
+});
+
+it("a link followed to a FIFO is not taken for a dangling one", () => {
+  const cwd = tree({}, { ".env": "pipe" });
+  execFileSync("mkfifo", [join(cwd, "pipe")]);
+  const search = "-type p -name '.e*' -exec cat {} +";
+  expect(blocks(`find -L . ${search}`, cwd)).toBe(true);
+  expect(blocks(`find . ${search}`, cwd)).toBe(false);
 });
 
 describe("how much of it is read", () => {

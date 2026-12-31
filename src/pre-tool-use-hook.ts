@@ -761,9 +761,10 @@ function entryType(
   if (entry.isFile()) return "f";
   if (entry.isDirectory()) return "d";
   if (!entry.isSymbolicLink()) return "other";
-  if (followsLinks && isDirectory(file)) return "d";
-  if (followsLinks && isRegularFile(file)) return "f";
-  return "l";
+  if (!followsLinks) return "l";
+  if (isDirectory(file)) return "d";
+  if (isRegularFile(file)) return "f";
+  return fs.existsSync(file) ? "other" : "l";
 }
 
 function directoryId(directory: string): string {
@@ -827,11 +828,13 @@ function* filesFound(
       for (const { directory, shownAs } of runsIn) {
         const besideIt = path.resolve(
           directory,
-          relative.replaceAll("{}", name),
+          relative.replaceAll("{}", () => name),
         );
         if (reads.found && besideIt === file) continue;
         if (fromVariable && besideIt !== file) {
-          const shownName = relative.replaceAll("{}", path.basename(shown));
+          const shownName = relative.replaceAll("{}", () =>
+            path.basename(shown),
+          );
           writtenAs.set(besideIt, path.join(shownAs, shownName));
         }
         yield { file: besideIt, readsDirectory };
@@ -900,9 +903,12 @@ function* filesFound(
   // The first directory is walked even when the window has closed, since a
   // `.env` in it is judged on its name.
   for (const directory of queue) {
+    const outOfTime = (): boolean =>
+      directory !== queue[0] && readWindowClosed();
+    if (budget.entries <= 0 || outOfTime()) return;
     const shown = writtenAs.get(directory.path);
     for (const entry of directoryEntries(directory.path, budget)) {
-      if (directory !== queue[0] && readWindowClosed()) return;
+      if (outOfTime()) return;
       const file = path.join(directory.path, entry.name);
       if (shown !== undefined)
         writtenAs.set(file, path.join(shown, entry.name));

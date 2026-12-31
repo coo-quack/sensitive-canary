@@ -219,6 +219,7 @@ describe("package runners", () => {
     ["pnpm -C d exec 'cat f'", ["d/f"]],
     ["pnpm -C d exec cat f < in.txt", ["d/f", "in.txt"]],
     ["pnpm -C d exec wc -l < in.txt", []],
+    ["pnpm -C > out.txt d exec cat f", ["d/f"]],
     ["pnpm -C a exec pnpm -C b exec cat f", ["a/b/f"]],
     ["npm --prefix d exec cat f", ["f"]],
   ])("%j reads %j", (command, read) => {
