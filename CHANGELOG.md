@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- The README and `docs/rules.md` describe what v0.17.3 does: a search with no path now includes `ast-grep`, a relative path is looked for in the directory `pnpm -C`, `yarn --cwd` or `bun --cwd` gives, and the limits name what stays unscanned (`git -C`, `pnpm --filter`, `npm -w`, `yarn workspace`, a parameter of an inline `sh -c`). The environment-printing commands (`env`, `printenv`, `export -p`) are listed in `docs/rules.md`, and the source tree in the README names every file under `src/lib` (#455)
+
 ## v0.17.3 (2026-12-31)
 
 ### Fixes
