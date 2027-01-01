@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v0.17.4 (2027-01-01)
+
+No rule or hook changes since v0.17.3.
 
 ### Documentation
 
